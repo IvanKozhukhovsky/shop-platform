@@ -1,0 +1,258 @@
+openapi: 3.0.3
+info:
+  title: Payments Service API
+  version: 1.0.0
+  description: Payments service for processing payment operations (authorize, capture, refund)
+
+servers:
+  - url: http://localhost:8084
+    description: Local development server
+  - url: http://api-gateway:8080
+    description: API Gateway
+
+paths:
+  /api/v1/payments/authorize:
+    post:
+      summary: Authorize a payment
+      description: Authorizes a payment for an order (PSP emulation)
+      operationId: authorizePayment
+      tags:
+        - payments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthorizeRequest'
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Idempotency key for request deduplication
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payment authorized successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorizeResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Payment authorization failed (PSP emulation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/payments/capture:
+    post:
+      summary: Capture a payment
+      description: Captures a previously authorized payment
+      operationId: capturePayment
+      tags:
+        - payments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureRequest'
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Idempotency key for request deduplication
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payment captured successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaptureResponse'
+        '400':
+          description: Invalid request or payment not in authorized status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Payment capture failed (PSP emulation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Payment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/payments/refund:
+    post:
+      summary: Refund a payment
+      description: Refunds a previously captured payment
+      operationId: refundPayment
+      tags:
+        - payments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundRequest'
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Idempotency key for request deduplication
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payment refunded successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefundResponse'
+        '400':
+          description: Invalid request or payment not in captured status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Payment refund failed (PSP emulation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Payment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  schemas:
+    AuthorizeRequest:
+      type: object
+      required:
+        - order_id
+        - amount_cents
+      properties:
+        order_id:
+          type: string
+          format: uuid
+          description: Order ID for which payment is being authorized
+        amount_cents:
+          type: integer
+          minimum: 1
+          description: Payment amount in cents
+        currency:
+          type: string
+          default: USD
+          description: Currency code (ISO 4217)
+
+    AuthorizeResponse:
+      type: object
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        amount_cents:
+          type: integer
+        currency:
+          type: string
+        status:
+          type: string
+          enum: [pending, authorized, captured, failed, refunded]
+
+    CaptureRequest:
+      type: object
+      required:
+        - payment_id
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+          description: Payment ID to capture
+
+    CaptureResponse:
+      type: object
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        amount_cents:
+          type: integer
+        status:
+          type: string
+          enum: [pending, authorized, captured, failed, refunded]
+
+    RefundRequest:
+      type: object
+      required:
+        - payment_id
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+          description: Payment ID to refund
+
+    RefundResponse:
+      type: object
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        amount_cents:
+          type: integer
+        status:
+          type: string
+          enum: [pending, authorized, captured, failed, refunded]
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Error message
+

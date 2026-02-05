@@ -1,0 +1,386 @@
+version: '3'
+
+vars:
+  DOCKER_COMPOSE: docker compose -f deploy/compose/docker-compose.infra.yml
+  GO_VERSION: "1.24"
+
+tasks:
+  default:
+    desc: Показать доступные задачи
+    cmds:
+      - task --list
+
+  # ========== Инфраструктура ==========
+  infra:schemas:init:
+    desc: Создать схемы (если отсутствуют)
+    cmds:
+      - |
+        PGPASSWORD=postgres psql -h localhost -p 5433 -U postgres -d shop -v ON_ERROR_STOP=1 -c \
+        "CREATE SCHEMA IF NOT EXISTS auth;
+         CREATE SCHEMA IF NOT EXISTS catalog;
+         CREATE SCHEMA IF NOT EXISTS inventory;
+         CREATE SCHEMA IF NOT EXISTS orders;
+         CREATE SCHEMA IF NOT EXISTS payments;
+         CREATE SCHEMA IF NOT EXISTS notifications;
+         CREATE SCHEMA IF NOT EXISTS reporting;"
+
+  infra:up:
+    desc: Запустить инфраструктуру (Postgres, Kafka, Prometheus, Grafana, Jaeger, Otel Collector)
+    cmds:
+      - '{{.DOCKER_COMPOSE}} up -d'
+      - 'echo "Инфраструктура запущена:"'
+      - 'echo "  - Postgres: localhost:5433"'
+      - 'echo "  - Kafka: localhost:9092"'
+      - 'echo "  - Prometheus: http://localhost:9090"'
+      - 'echo "  - Grafana: http://localhost:3000 (admin/admin)"'
+      - 'echo "  - Jaeger: http://localhost:16686"'
+
+  infra:down:
+    desc: Остановить инфраструктуру
+    cmds:
+      - '{{.DOCKER_COMPOSE}} down'
+
+  infra:logs:
+    desc: Показать логи инфраструктуры
+    cmds:
+      - '{{.DOCKER_COMPOSE}} logs -f {{.CLI_ARGS}}'
+
+  infra:ps:
+    desc: Показать статус контейнеров инфраструктуры
+    cmds:
+      - '{{.DOCKER_COMPOSE}} ps'
+
+  # ========== Сервисы ==========
+  # Замена на запуск в демон-режиме
+  # svc:auth:run:
+  #   desc: Запустить auth-service на порту 8081
+  #   cmds:
+  #     - go run ./cmd/auth-service
+  #   env:
+  #     PORT: "8081"
+  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth"
+  #     JWT_SECRET: "dev-secret-key-change-in-production"
+  #     JWT_REFRESH_SECRET: "dev-refresh-secret-key"
+
+  # svc:catalog:run:
+  #   desc: Запустить catalog-service на порту 8082
+  #   cmds:
+  #     - go run ./cmd/catalog-service
+  #   env:
+  #     PORT: "8082"
+  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog"
+  #     KAFKA_BROKERS: "localhost:9092"
+
+  # svc:inventory:run:
+  #   desc: Запустить inventory-service на порту 8083
+  #   cmds:
+  #     - go run ./cmd/inventory-service
+  #   env:
+  #     PORT: "8083"
+  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory"
+  #     KAFKA_BROKERS: "localhost:9092"
+
+  # svc:orders:run:
+  #   desc: Запустить orders-service на порту 8084
+  #   cmds:
+  #     - go run ./cmd/orders-service
+  #   env:
+  #     PORT: "8084"
+  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders"
+  #     KAFKA_BROKERS: "localhost:9092"
+  #     INVENTORY_SERVICE_URL: "http://localhost:8083"
+  #     PAYMENTS_SERVICE_URL: "http://localhost:8085"
+
+  # svc:payments:run:
+  #   desc: Запустить payments-service на порту 8085
+  #   cmds:
+  #     - go run ./cmd/payments-service
+  #   env:
+  #     PORT: "8085"
+  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments"
+  #     KAFKA_BROKERS: "localhost:9092"
+
+  # svc:notify:run:
+  #   desc: Запустить notification-service на порту 8086
+  #   cmds:
+  #     - go run ./cmd/notification-service
+  #   env:
+  #     PORT: "8086"
+  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications"
+  #     KAFKA_BROKERS: "localhost:9092"
+
+  # svc:reporting:run:
+  #   desc: Запустить reporting-service на порту 8087
+  #   cmds:
+  #     - go run ./cmd/reporting-service
+  #   env:
+  #     PORT: "8087"
+  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting"
+  #     KAFKA_BROKERS: "localhost:9092"
+
+  # svc:gateway:run:
+  #   desc: Запустить api-gateway на порту 8080
+  #   cmds:
+  #     - go run ./cmd/api-gateway
+  #   env:
+  #     PORT: "8080"
+  #     AUTH_SERVICE_URL: "http://localhost:8081"
+  #     CATALOG_SERVICE_URL: "http://localhost:8082"
+  #     INVENTORY_SERVICE_URL: "http://localhost:8083"
+  #     ORDERS_SERVICE_URL: "http://localhost:8084"
+  #     PAYMENTS_SERVICE_URL: "http://localhost:8085"
+  #     NOTIFICATION_SERVICE_URL: "http://localhost:8086"
+  #     REPORTING_SERVICE_URL: "http://localhost:8087"
+  #     JWT_SECRET: "dev-secret-key-change-in-production"
+
+  all:run:
+    desc: Запустить все сервисы параллельно в фоновом режиме
+    cmds:
+      - mkdir -p logs
+      - |
+        PORT=8081 \
+        DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth" \
+        JWT_SECRET="dev-secret-key-change-in-production" \
+        JWT_REFRESH_SECRET="dev-refresh-secret-key" \
+        go run ./cmd/auth-service > logs/auth-service.log 2>&1 &
+      - |
+        PORT=8082 \
+        DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog" \
+        KAFKA_BROKERS="localhost:9092" \
+        go run ./cmd/catalog-service > logs/catalog-service.log 2>&1 &
+      - |
+        PORT=8083 \
+        DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory" \
+        KAFKA_BROKERS="localhost:9092" \
+        go run ./cmd/inventory-service > logs/inventory-service.log 2>&1 &
+      - |
+        PORT=8084 \
+        DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders" \
+        KAFKA_BROKERS="localhost:9092" \
+        CATALOG_SERVICE_URL="http://localhost:8082" \
+        INVENTORY_SERVICE_URL="http://localhost:8083" \
+        PAYMENTS_SERVICE_URL="http://localhost:8085" \
+        go run ./cmd/orders-service > logs/orders-service.log 2>&1 &
+      - |
+        PORT=8085 \
+        DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments" \
+        KAFKA_BROKERS="localhost:9092" \
+        go run ./cmd/payments-service > logs/payments-service.log 2>&1 &
+      - |
+        PORT=8086 \
+        DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications" \
+        KAFKA_BROKERS="localhost:9092" \
+        go run ./cmd/notification-service > logs/notification-service.log 2>&1 &
+      - |
+        PORT=8087 \
+        DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting" \
+        KAFKA_BROKERS="localhost:9092" \
+        go run ./cmd/reporting-service > logs/reporting-service.log 2>&1 &
+      - |
+        PORT=8080 \
+        AUTH_SERVICE_URL="http://localhost:8081" \
+        CATALOG_SERVICE_URL="http://localhost:8082" \
+        INVENTORY_SERVICE_URL="http://localhost:8083" \
+        ORDERS_SERVICE_URL="http://localhost:8084" \
+        PAYMENTS_SERVICE_URL="http://localhost:8085" \
+        NOTIFICATION_SERVICE_URL="http://localhost:8086" \
+        REPORTING_SERVICE_URL="http://localhost:8087" \
+        JWT_SECRET="dev-secret-key-change-in-production" \
+        go run ./cmd/api-gateway > logs/api-gateway.log 2>&1 &
+      - sleep 3
+      - echo "Все сервисы запущены в фоновом режиме!"
+      - echo "Логи находятся в директории logs/"
+      - echo "Просмотр логов 'tail -f logs/service-name.log'"
+      - echo "Остановка всех сервисов 'task all:stop'"
+
+  all:stop:
+    desc: Остановить все запущенные сервисы
+    cmds:
+      - pkill -f "go run ./cmd/auth-service" || true
+      - pkill -f "go run ./cmd/catalog-service" || true
+      - pkill -f "go run ./cmd/inventory-service" || true
+      - pkill -f "go run ./cmd/orders-service" || true
+      - pkill -f "go run ./cmd/payments-service" || true
+      - pkill -f "go run ./cmd/notification-service" || true
+      - pkill -f "go run ./cmd/reporting-service" || true
+      - pkill -f "go run ./cmd/api-gateway" || true
+      - echo "Все сервисы остановлены"
+
+  all:logs:
+    desc: Показать последние 50 строк логов всех сервисов
+    cmds:
+      - tail -n 50 logs/*.log
+
+  # ========== Миграции ==========
+  migrate:up:
+    desc: Применить все миграции
+    cmds:
+      - task: migrate:up:auth
+      - task: migrate:up:catalog
+      - task: migrate:up:inventory
+      - task: migrate:up:orders
+      - task: migrate:up:payments
+      - task: migrate:up:notifications
+      - task: migrate:up:reporting
+
+  migrate:down:
+    desc: Откатить все миграции
+    cmds:
+      - task: migrate:down:auth
+      - task: migrate:down:catalog
+      - task: migrate:down:inventory
+      - task: migrate:down:orders
+      - task: migrate:down:payments
+      - task: migrate:down:notifications
+      - task: migrate:down:reporting
+
+  migrate:up:auth:
+    desc: Применить миграции auth схемы
+    cmds:
+      - migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth&x-migrations-table=auth_schema_migrations" up
+
+  migrate:down:auth:
+    desc: Откатить миграции auth схемы
+    cmds:
+      - migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth&x-migrations-table=auth_schema_migrations" down
+
+  migrate:up:catalog:
+    desc: Применить миграции catalog схемы
+    cmds:
+      - migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog&x-migrations-table=catalog_schema_migrations" up
+
+  migrate:down:catalog:
+    desc: Откатить миграции catalog схемы
+    cmds:
+      - migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog&x-migrations-table=catalog_schema_migrations" down
+
+  migrate:up:inventory:
+    desc: Применить миграции inventory схемы
+    cmds:
+      - migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory&x-migrations-table=inventory_schema_migrations" up
+
+  migrate:down:inventory:
+    desc: Откатить миграции inventory схемы
+    cmds:
+      - migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory&x-migrations-table=inventory_schema_migrations" down
+
+  migrate:up:orders:
+    desc: Применить миграции orders схемы
+    cmds:
+      - migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders&x-migrations-table=orders_schema_migrations" up
+
+  migrate:down:orders:
+    desc: Откатить миграции orders схемы
+    cmds:
+      - migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders&x-migrations-table=orders_schema_migrations" down
+
+  migrate:up:payments:
+    desc: Применить миграции payments схемы
+    cmds:
+      - migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments&x-migrations-table=payments_schema_migrations" up
+
+  migrate:down:payments:
+    desc: Откатить миграции payments схемы
+    cmds:
+      - migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments&x-migrations-table=payments_schema_migrations" down
+
+  migrate:up:notifications:
+    desc: Применить миграции notifications схемы
+    cmds:
+      - migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications&x-migrations-table=notifications_schema_migrations" up
+
+  migrate:down:notifications:
+    desc: Откатить миграции notifications схемы
+    cmds:
+      - migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications&x-migrations-table=notifications_schema_migrations" down
+
+  migrate:up:reporting:
+    desc: Применить миграции reporting схемы
+    cmds:
+      - migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting&x-migrations-table=reporting_schema_migrations" up
+
+  migrate:down:reporting:
+    desc: Откатить миграции reporting схемы
+    cmds:
+      - migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting&x-migrations-table=reporting_schema_migrations" down
+
+  # ========== Тестирование ==========
+  test:
+    desc: Запустить все тесты
+    cmds:
+      - go test -v -race -coverprofile=coverage.out ./...
+      - 'echo "Coverage report generated: coverage.out"'
+
+  test:unit:
+    desc: Запустить только unit-тесты
+    cmds:
+      - go test -v -short ./...
+
+  test:integration:
+    desc: Запустить интеграционные тесты (требует запущенной инфраструктуры)
+    cmds:
+      - go test -v -tags=integration ./...
+
+  # ========== Линтинг ==========
+  lint:
+    desc: Запустить golangci-lint
+    cmds:
+      - golangci-lint run ./...
+
+  lint:fix:
+    desc: Исправить проблемы линтера автоматически
+    cmds:
+      - golangci-lint run --fix ./...
+
+  # ========== Сборка ==========
+  build:
+    desc: Собрать все сервисы
+    cmds:
+      - mkdir -p bin
+      - go build -o bin/auth-service ./cmd/auth-service
+      - go build -o bin/catalog-service ./cmd/catalog-service
+      - go build -o bin/inventory-service ./cmd/inventory-service
+      - go build -o bin/orders-service ./cmd/orders-service
+      - go build -o bin/payments-service ./cmd/payments-service
+      - go build -o bin/notification-service ./cmd/notification-service
+      - go build -o bin/reporting-service ./cmd/reporting-service
+      - go build -o bin/api-gateway ./cmd/api-gateway
+      - 'echo "Все сервисы собраны в директорию bin/"'
+
+  build:docker:
+    desc: Собрать Docker-образы для всех сервисов
+    cmds:
+      - docker build -t shop-platform/auth-service:latest -f deploy/docker/Dockerfile.auth-service .
+      - docker build -t shop-platform/catalog-service:latest -f deploy/docker/Dockerfile.catalog-service .
+      - docker build -t shop-platform/inventory-service:latest -f deploy/docker/Dockerfile.inventory-service .
+      - docker build -t shop-platform/orders-service:latest -f deploy/docker/Dockerfile.orders-service .
+      - docker build -t shop-platform/payments-service:latest -f deploy/docker/Dockerfile.payments-service .
+      - docker build -t shop-platform/notification-service:latest -f deploy/docker/Dockerfile.notification-service .
+      - docker build -t shop-platform/reporting-service:latest -f deploy/docker/Dockerfile.reporting-service .
+      - docker build -t shop-platform/api-gateway:latest -f deploy/docker/Dockerfile.api-gateway .
+
+  # ========== Нагрузочное тестирование ==========
+  load:
+    desc: Запустить нагрузочное тестирование на /orders
+    cmds:
+      - 'echo "Запуск нагрузочного тестирования на /orders..."'
+      - |
+        hey -n 1000 -c 10 -m POST \
+          -H "Content-Type: application/json" \
+          -d '{"items":[{"product_id":"test","qty":1}]}' \
+          http://localhost:8080/api/v1/orders
+
+  # ========== Очистка ==========
+  clean:
+    desc: Очистить собранные бинарники и временные файлы
+    cmds:
+      - rm -rf bin/
+      - rm -f coverage.out
+      - go clean -cache
+
+  clean:all:
+    desc: Очистить всё включая Docker volumes
+    cmds:
+      - task: clean
+      - '{{.DOCKER_COMPOSE}} down -v'
+      - docker system prune -f
