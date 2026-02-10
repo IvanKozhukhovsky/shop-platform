@@ -93,7 +93,7 @@ func LoadConfig() *Config {
 			Inventory:     getEnvOrDefault("INVENTORY_SERVICE_URL", defaultInventoryEndpoint),
 			Orders:        getEnvOrDefault("ORDERS_SERVICE_URL", defaultOrdersEndpoint),
 			Payments:      getEnvOrDefault("PAYMENTS_SERVICE_URL", defaultPaymentsEndpoint),
-			Notifications: getEnvOrDefault("NOTIFICATIONS_SERVICE_URL", defaultNotificationsEndpoint),
+			Notifications: getEnvOrDefault("NOTIFICATION_SERVICE_URL", defaultNotificationsEndpoint),
 			Reporting:     getEnvOrDefault("REPORTING_SERVICE_URL", defaultReportingEndpoint),
 		},
 	}

@@ -7,26 +7,38 @@
 ```bash
 # Запуск всех сервисов инфраструктуры (PostgreSQL, Kafka, Prometheus, Grafana, Jaeger)
 task infra:up
+```
 
-# Инициализация схем БД
+**Важно:** образ Postgres не применяет миграции автоматически. После первого запуска инфраструктуры **обязательно** выполните:
+
+```bash
+# Создание схем БД (один раз)
 task infra:schemas:init
 
-# Применение миграций
-task migrate:up:all
+# Применение миграций по всем схемам
+task migrate:up
 ```
+
+Без этих шагов сервисы не смогут подключиться к БД.
 
 ## 2. Запуск сервисов
 
 ```bash
-# Запуск всех сервисов
+# Запуск всех сервисов в фоне (логи в logs/)
 task all:run
 
-# Или по отдельности
-task run:api-gateway
-task run:auth-service
-task run:catalog-service
-# и т.д.
+# Или по одному сервису в текущем терминале:
+task svc:gateway:run   # API Gateway (8080)
+task svc:auth:run      # Auth (8081)
+task svc:catalog:run   # Catalog (8082)
+task svc:inventory:run  # Inventory (8083)
+task svc:orders:run    # Orders (8084)
+task svc:payments:run  # Payments (8085)
+task svc:notify:run    # Notification (8086)
+task svc:reporting:run # Reporting (8087)
 ```
+
+Остановка всех фоновых сервисов: `task all:stop`.
 
 ## 3. Проверка работоспособности
 

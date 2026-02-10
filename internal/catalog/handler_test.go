@@ -14,10 +14,16 @@ import (
 	"go.uber.org/zap/zaptest"
 )
 
+var (
+	testMetricsOnce sync.Once
+	testMetrics     *Metrics
+)
+
 func setupTestHandler(t *testing.T) *Handler {
 	t.Helper()
 	logger := zaptest.NewLogger(t)
-	metrics := NewMetrics()
+	testMetricsOnce.Do(func() { testMetrics = NewMetrics() })
+	metrics := testMetrics
 
 	repo := newMockRepository()
 	service := NewService(repo, logger, metrics)

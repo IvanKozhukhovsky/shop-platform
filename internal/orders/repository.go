@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 )
@@ -35,9 +36,9 @@ func (r *Repository) CreateOrderWithOutbox(ctx context.Context, order *Order, ev
 	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
 		// Insert order
 		_, err := tx.Exec(ctx,
-			`INSERT INTO orders (id, user_id, status, total_cents, created_at, updated_at)
-			 VALUES ($1, $2, $3, $4, $5, $6)`,
-			order.ID, order.UserID, order.Status, order.TotalCents, order.CreatedAt, order.UpdatedAt,
+			`INSERT INTO orders (id, user_id, status, total_cents, latest_payment_id, created_at, updated_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			order.ID, order.UserID, order.Status, order.TotalCents, nullUUID(order.LatestPaymentID), order.CreatedAt, order.UpdatedAt,
 		)
 		if err != nil {
 			return err
@@ -74,17 +75,28 @@ func (r *Repository) CreateOrderWithOutbox(ctx context.Context, order *Order, ev
 	})
 }
 
+func nullUUID(u uuid.UUID) interface{} {
+	if u == uuid.Nil {
+		return nil
+	}
+	return u
+}
+
 // GetOrderByID retrieves an order by ID with all items
 func (r *Repository) GetOrderByID(ctx context.Context, orderID uuid.UUID) (*Order, error) {
 	var order Order
+	var latestPaymentID pgtype.UUID
 	err := r.pool.QueryRow(ctx,
-		`SELECT id, user_id, status, total_cents, created_at, updated_at
+		`SELECT id, user_id, status, total_cents, latest_payment_id, created_at, updated_at
 		 FROM orders WHERE id = $1`,
 		orderID,
 	).Scan(
 		&order.ID, &order.UserID, &order.Status, &order.TotalCents,
-		&order.CreatedAt, &order.UpdatedAt,
+		&latestPaymentID, &order.CreatedAt, &order.UpdatedAt,
 	)
+	if err == nil && latestPaymentID.Valid {
+		order.LatestPaymentID = uuid.UUID(latestPaymentID.Bytes)
+	}
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, ErrOrderNotFound
@@ -184,6 +196,15 @@ func (r *Repository) GetUnprocessedOutboxRecords(ctx context.Context, limit int)
 	}
 
 	return records, rows.Err()
+}
+
+// SetOrderPaymentID sets latest_payment_id for an order (after authorize)
+func (r *Repository) SetOrderPaymentID(ctx context.Context, orderID, paymentID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE orders SET latest_payment_id = $1, updated_at = NOW() WHERE id = $2`,
+		paymentID, orderID,
+	)
+	return err
 }
 
 // MarkOutboxRecordProcessed marks an outbox record as processed

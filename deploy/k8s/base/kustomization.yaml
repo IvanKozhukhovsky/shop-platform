@@ -6,8 +6,18 @@ resources:
   - auth-service/service.yaml
   - catalog-service/deployment.yaml
   - catalog-service/service.yaml
+  - inventory-service/deployment.yaml
+  - inventory-service/service.yaml
   - orders-service/deployment.yaml
   - orders-service/service.yaml
+  - payments-service/deployment.yaml
+  - payments-service/service.yaml
+  - notification-service/deployment.yaml
+  - notification-service/service.yaml
+  - reporting-service/deployment.yaml
+  - reporting-service/service.yaml
+  - api-gateway/deployment.yaml
+  - api-gateway/service.yaml
   - configmap.yaml
 
 commonLabels:

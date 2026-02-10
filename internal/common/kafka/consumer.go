@@ -56,7 +56,7 @@ func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 					zap.Int32("partition", message.Partition),
 					zap.Int64("offset", message.Offset),
 				)
-				session.MarkMessage(message, "")
+				// Do not mark — let broker retry or DLQ handle
 				continue
 			}
 
@@ -89,18 +89,17 @@ func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 					zap.String("aggregate_id", event.AggregateID),
 					zap.String("topic", message.Topic),
 				)
-				// Continue processing - mark message to avoid infinite reprocessing
-				// In production, consider dead-letter queue
+				// Do not mark — event will be retried; add DLQ + retry limit in production
 			} else {
 				h.logger.Debug("event processed successfully",
 					zap.String("event_type", event.EventType),
 					zap.String("event_id", event.EventID),
 					zap.String("topic", message.Topic),
 				)
+				session.MarkMessage(message, "")
 			}
 
 			span.End()
-			session.MarkMessage(message, "")
 
 		case <-session.Context().Done():
 			return nil

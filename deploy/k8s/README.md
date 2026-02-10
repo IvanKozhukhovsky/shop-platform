@@ -9,8 +9,14 @@ deploy/k8s/
 ├── base/                    # Базовые манифесты
 │   ├── auth-service/
 │   ├── catalog-service/
+│   ├── inventory-service/
 │   ├── orders-service/
+│   ├── payments-service/
+│   ├── notification-service/
+│   ├── reporting-service/
+│   ├── api-gateway/
 │   ├── configmap.yaml
+│   ├── secrets-example.yaml
 │   └── kustomization.yaml
 └── overlays/
     ├── development/         # Конфигурация для dev
@@ -19,17 +25,17 @@ deploy/k8s/
 
 ## Подготовка
 
-1. Создайте секреты:
+1. Создайте секреты для всех сервисов (auth, catalog, inventory, orders, payments, notification, reporting, api-gateway):
 
 ```bash
-# Пример создания секретов
+# Пример для auth-service
 kubectl create secret generic auth-secrets \
   --from-literal=database-url='postgres://...' \
   --from-literal=jwt-secret='your-secret' \
   --from-literal=jwt-refresh-secret='your-refresh-secret'
 ```
 
-Или используйте файл `secrets-example.yaml` как шаблон.
+Полный список секретов и ключей — в файле `base/secrets-example.yaml` (используйте как шаблон, не коммитьте реальные значения).
 
 2. Примените манифесты:
 

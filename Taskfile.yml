@@ -51,87 +51,87 @@ tasks:
       - '{{.DOCKER_COMPOSE}} ps'
 
   # ========== Сервисы ==========
-  # Замена на запуск в демон-режиме
-  # svc:auth:run:
-  #   desc: Запустить auth-service на порту 8081
-  #   cmds:
-  #     - go run ./cmd/auth-service
-  #   env:
-  #     PORT: "8081"
-  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth"
-  #     JWT_SECRET: "dev-secret-key-change-in-production"
-  #     JWT_REFRESH_SECRET: "dev-refresh-secret-key"
+  svc:auth:run:
+    desc: Запустить auth-service на порту 8081
+    cmds:
+      - go run ./cmd/auth-service
+    env:
+      PORT: "8081"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth"
+      JWT_SECRET: "dev-secret-key-change-in-production"
+      JWT_REFRESH_SECRET: "dev-refresh-secret-key"
 
-  # svc:catalog:run:
-  #   desc: Запустить catalog-service на порту 8082
-  #   cmds:
-  #     - go run ./cmd/catalog-service
-  #   env:
-  #     PORT: "8082"
-  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog"
-  #     KAFKA_BROKERS: "localhost:9092"
+  svc:catalog:run:
+    desc: Запустить catalog-service на порту 8082
+    cmds:
+      - go run ./cmd/catalog-service
+    env:
+      PORT: "8082"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog"
+      KAFKA_BROKERS: "localhost:9092"
 
-  # svc:inventory:run:
-  #   desc: Запустить inventory-service на порту 8083
-  #   cmds:
-  #     - go run ./cmd/inventory-service
-  #   env:
-  #     PORT: "8083"
-  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory"
-  #     KAFKA_BROKERS: "localhost:9092"
+  svc:inventory:run:
+    desc: Запустить inventory-service на порту 8083
+    cmds:
+      - go run ./cmd/inventory-service
+    env:
+      PORT: "8083"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory"
+      KAFKA_BROKERS: "localhost:9092"
 
-  # svc:orders:run:
-  #   desc: Запустить orders-service на порту 8084
-  #   cmds:
-  #     - go run ./cmd/orders-service
-  #   env:
-  #     PORT: "8084"
-  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders"
-  #     KAFKA_BROKERS: "localhost:9092"
-  #     INVENTORY_SERVICE_URL: "http://localhost:8083"
-  #     PAYMENTS_SERVICE_URL: "http://localhost:8085"
+  svc:orders:run:
+    desc: Запустить orders-service на порту 8084
+    cmds:
+      - go run ./cmd/orders-service
+    env:
+      PORT: "8084"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders"
+      KAFKA_BROKERS: "localhost:9092"
+      CATALOG_SERVICE_URL: "http://localhost:8082"
+      INVENTORY_SERVICE_URL: "http://localhost:8083"
+      PAYMENTS_SERVICE_URL: "http://localhost:8085"
 
-  # svc:payments:run:
-  #   desc: Запустить payments-service на порту 8085
-  #   cmds:
-  #     - go run ./cmd/payments-service
-  #   env:
-  #     PORT: "8085"
-  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments"
-  #     KAFKA_BROKERS: "localhost:9092"
+  svc:payments:run:
+    desc: Запустить payments-service на порту 8085
+    cmds:
+      - go run ./cmd/payments-service
+    env:
+      PORT: "8085"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments"
+      KAFKA_BROKERS: "localhost:9092"
 
-  # svc:notify:run:
-  #   desc: Запустить notification-service на порту 8086
-  #   cmds:
-  #     - go run ./cmd/notification-service
-  #   env:
-  #     PORT: "8086"
-  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications"
-  #     KAFKA_BROKERS: "localhost:9092"
+  svc:notify:run:
+    desc: Запустить notification-service на порту 8086
+    cmds:
+      - go run ./cmd/notification-service
+    env:
+      PORT: "8086"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications"
+      KAFKA_BROKERS: "localhost:9092"
 
-  # svc:reporting:run:
-  #   desc: Запустить reporting-service на порту 8087
-  #   cmds:
-  #     - go run ./cmd/reporting-service
-  #   env:
-  #     PORT: "8087"
-  #     DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting"
-  #     KAFKA_BROKERS: "localhost:9092"
+  svc:reporting:run:
+    desc: Запустить reporting-service на порту 8087
+    cmds:
+      - go run ./cmd/reporting-service
+    env:
+      PORT: "8087"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting"
+      KAFKA_BROKERS: "localhost:9092"
 
-  # svc:gateway:run:
-  #   desc: Запустить api-gateway на порту 8080
-  #   cmds:
-  #     - go run ./cmd/api-gateway
-  #   env:
-  #     PORT: "8080"
-  #     AUTH_SERVICE_URL: "http://localhost:8081"
-  #     CATALOG_SERVICE_URL: "http://localhost:8082"
-  #     INVENTORY_SERVICE_URL: "http://localhost:8083"
-  #     ORDERS_SERVICE_URL: "http://localhost:8084"
-  #     PAYMENTS_SERVICE_URL: "http://localhost:8085"
-  #     NOTIFICATION_SERVICE_URL: "http://localhost:8086"
-  #     REPORTING_SERVICE_URL: "http://localhost:8087"
-  #     JWT_SECRET: "dev-secret-key-change-in-production"
+  svc:gateway:run:
+    desc: Запустить api-gateway на порту 8080
+    cmds:
+      - go run ./cmd/api-gateway
+    env:
+      PORT: "8080"
+      AUTH_SERVICE_URL: "http://localhost:8081"
+      CATALOG_SERVICE_URL: "http://localhost:8082"
+      INVENTORY_SERVICE_URL: "http://localhost:8083"
+      ORDERS_SERVICE_URL: "http://localhost:8084"
+      PAYMENTS_SERVICE_URL: "http://localhost:8085"
+      NOTIFICATION_SERVICE_URL: "http://localhost:8086"
+      REPORTING_SERVICE_URL: "http://localhost:8087"
+      JWT_SECRET: "dev-secret-key-change-in-production"
 
   all:run:
     desc: Запустить все сервисы параллельно в фоновом режиме

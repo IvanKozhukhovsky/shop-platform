@@ -180,7 +180,7 @@ func main() {
 		})
 
 		r.Route("/api/v1/payments", func(r chi.Router) {
-			r.Mount("/", paymentsProxy.RoutePrefix("/api/v1/payments"))
+			r.Mount("/", paymentsProxy)
 		})
 
 		r.Route("/notifications", func(r chi.Router) {
@@ -196,7 +196,7 @@ func main() {
 		})
 
 		r.Route("/api/v1/reports", func(r chi.Router) {
-			r.Mount("/", reportingProxy.RoutePrefix("/api/v1/reports"))
+			r.Mount("/", reportingProxy)
 		})
 	})
 

@@ -1,7 +1,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-bases:
+resources:
   - ../../base
 
 replicas:
@@ -9,7 +9,17 @@ replicas:
     count: 3
   - name: catalog-service
     count: 3
+  - name: inventory-service
+    count: 3
   - name: orders-service
+    count: 3
+  - name: payments-service
+    count: 3
+  - name: notification-service
+    count: 3
+  - name: reporting-service
+    count: 3
+  - name: api-gateway
     count: 3
 
 commonLabels:

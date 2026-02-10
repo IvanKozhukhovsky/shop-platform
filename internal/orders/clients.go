@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -19,6 +20,26 @@ type HTTPPaymentClient struct {
 	logger     *zap.Logger
 }
 
+// HTTPStatusError represents a non-2xx HTTP response from a downstream service.
+// It is used to distinguish retryable (5xx, network) errors from non-retryable (4xx) errors.
+type HTTPStatusError struct {
+	StatusCode int
+	Body       []byte
+}
+
+func (e *HTTPStatusError) Error() string {
+	if len(e.Body) == 0 {
+		return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
+	}
+	// Avoid exploding logs with huge bodies.
+	const max = 200
+	body := e.Body
+	if len(body) > max {
+		body = append(append([]byte(nil), body[:max]...), []byte("...")...)
+	}
+	return fmt.Sprintf("unexpected status code: %d, body: %s", e.StatusCode, string(body))
+}
+
 // NewHTTPPaymentClient creates a new HTTP payment client
 func NewHTTPPaymentClient(baseURL string, logger *zap.Logger) *HTTPPaymentClient {
 	return &HTTPPaymentClient{
@@ -30,38 +51,55 @@ func NewHTTPPaymentClient(baseURL string, logger *zap.Logger) *HTTPPaymentClient
 	}
 }
 
-// AuthorizePayment authorizes a payment
-func (c *HTTPPaymentClient) AuthorizePayment(ctx context.Context, orderID uuid.UUID, amountCents int) error {
+// AuthorizePayment authorizes a payment and returns payment_id for capture/refund
+func (c *HTTPPaymentClient) AuthorizePayment(ctx context.Context, orderID uuid.UUID, amountCents int) (uuid.UUID, error) {
 	reqBody := map[string]interface{}{
 		"order_id":     orderID.String(),
 		"amount_cents": amountCents,
 		"currency":     "USD",
 	}
 
-	return c.makeRequest(ctx, "POST", "/api/v1/payments/authorize", reqBody)
+	body, err := c.doRequest(ctx, "POST", "/api/v1/payments/authorize", reqBody)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	var resp struct {
+		PaymentID string `json:"payment_id"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return uuid.Nil, fmt.Errorf("failed to decode authorize response: %w", err)
+	}
+	if resp.PaymentID == "" {
+		return uuid.Nil, fmt.Errorf("authorize response missing payment_id")
+	}
+	paymentID, err := uuid.Parse(resp.PaymentID)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("invalid payment_id in response: %w", err)
+	}
+	return paymentID, nil
 }
 
-// CapturePayment captures a payment
-func (c *HTTPPaymentClient) CapturePayment(ctx context.Context, orderID uuid.UUID, amountCents int) error {
+// CapturePayment captures a payment by payment_id
+func (c *HTTPPaymentClient) CapturePayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error {
 	reqBody := map[string]interface{}{
-		"order_id":     orderID.String(),
-		"amount_cents": amountCents,
+		"payment_id": paymentID.String(),
 	}
 
-	return c.makeRequest(ctx, "POST", "/api/v1/payments/capture", reqBody)
+	_, err := c.doRequest(ctx, "POST", "/api/v1/payments/capture", reqBody)
+	return err
 }
 
-// RefundPayment refunds a payment
-func (c *HTTPPaymentClient) RefundPayment(ctx context.Context, orderID uuid.UUID, amountCents int) error {
+// RefundPayment refunds a payment by payment_id
+func (c *HTTPPaymentClient) RefundPayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error {
 	reqBody := map[string]interface{}{
-		"order_id":     orderID.String(),
-		"amount_cents": amountCents,
+		"payment_id": paymentID.String(),
 	}
 
-	return c.makeRequest(ctx, "POST", "/api/v1/payments/refund", reqBody)
+	_, err := c.doRequest(ctx, "POST", "/api/v1/payments/refund", reqBody)
+	return err
 }
 
-func (c *HTTPPaymentClient) makeRequest(ctx context.Context, method, path string, body interface{}) error {
+func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, body interface{}) ([]byte, error) {
 	url := c.baseURL + path
 
 	var reqBody []byte
@@ -69,28 +107,29 @@ func (c *HTTPPaymentClient) makeRequest(ctx context.Context, method, path string
 	if body != nil {
 		reqBody, err = json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("failed to marshal request body: %w", err)
+			return nil, fmt.Errorf("failed to marshal request body: %w", err)
 		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(reqBody))
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
+	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: respBody}
 	}
 
-	return nil
+	return respBody, nil
 }
 
 // HTTPCatalogClient implements CatalogClient using HTTP

@@ -32,23 +32,24 @@ test:
 lint:
 	golangci-lint run ./...
 
+# Порты: 5433 — при запуске через Docker Compose (task infra:up); 5432 — если Postgres запущен локально на стандартном порту
 migrate-up:
-	migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=auth" up
-	migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=catalog" up
-	migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=inventory" up
-	migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=orders" up
-	migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=payments" up
-	migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=notifications" up
-	migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=reporting" up
+	migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth" up
+	migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog" up
+	migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory" up
+	migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders" up
+	migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments" up
+	migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications" up
+	migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting" up
 
 migrate-down:
-	migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=auth" down
-	migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=catalog" down
-	migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=inventory" down
-	migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=orders" down
-	migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=payments" down
-	migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=notifications" down
-	migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=reporting" down
+	migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth" down
+	migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog" down
+	migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory" down
+	migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders" down
+	migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments" down
+	migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications" down
+	migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting" down
 
 run:
 	go run ./cmd/auth-service

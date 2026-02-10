@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -120,24 +121,42 @@ func main() {
 	topics := []string{"orders.events"}
 	
 	eventHandler := func(ctx context.Context, event *kafka.Event) error {
-		// Обрабатываем только order.created события
-		if event.EventType != "order.created" {
-			return nil
-		}
-
-		// Parse event data
-		var eventData inventory.OrderCreatedEventData
-		if err := json.Unmarshal(event.Data, &eventData); err != nil {
-			log.Error("failed to unmarshal order.created event data", zap.Error(err))
-			return err
-		}
-
 		traceID := event.TraceID
 		if traceID == "" {
 			traceID = event.EventID
 		}
 
-		return service.HandleOrderCreated(ctx, &eventData, traceID)
+		switch event.EventType {
+		case "order.created":
+			var eventData inventory.OrderCreatedEventData
+			if err := json.Unmarshal(event.Data, &eventData); err != nil {
+				log.Error("failed to unmarshal order.created event data", zap.Error(err))
+				return err
+			}
+			return service.HandleOrderCreated(ctx, &eventData, traceID)
+		case "order.failed", "order.cancelled":
+			orderIDStr := event.AggregateID
+			if orderIDStr == "" {
+				var data struct {
+					OrderID string `json:"order_id"`
+				}
+				if err := json.Unmarshal(event.Data, &data); err == nil && data.OrderID != "" {
+					orderIDStr = data.OrderID
+				}
+			}
+			if orderIDStr == "" {
+				log.Warn("order.failed/order.cancelled without order_id", zap.String("event_id", event.EventID))
+				return nil
+			}
+			orderID, err := uuid.Parse(orderIDStr)
+			if err != nil {
+				log.Warn("invalid order_id in terminal event", zap.String("order_id", orderIDStr), zap.Error(err))
+				return nil
+			}
+			return service.HandleOrderTerminal(ctx, orderID, event.EventType, traceID)
+		default:
+			return nil
+		}
 	}
 
 	kafkaHandler := kafka.NewConsumerGroupHandler(eventHandler, log)

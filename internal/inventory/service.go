@@ -48,16 +48,16 @@ func (s *Service) AdjustStock(ctx context.Context, req *AdjustStockRequest, idem
 		"qty":        stock.Qty,
 	}
 
-	dataBytes, _ := json.Marshal(eventData)
-	if err := s.kafkaProducer.Publish(
-		ctx,
-		"inventory.events",
-		stock.ProductID.String(),
-		"stock.adjusted",
-		json.RawMessage(dataBytes),
-		traceID,
-	); err != nil {
-		s.logger.Error("failed to publish stock.adjusted event", zap.Error(err))
+		dataBytes, _ := json.Marshal(eventData)
+		if err := s.kafkaProducer.Publish(
+			ctx,
+			"inventory.events",
+			stock.ProductID.String(),
+			"inventory.adjusted",
+			json.RawMessage(dataBytes),
+			traceID,
+		); err != nil {
+		s.logger.Error("failed to publish inventory.adjusted event", zap.Error(err))
 		// Don't fail the request if event publishing fails
 	}
 
@@ -92,10 +92,11 @@ func (s *Service) CreateReservation(ctx context.Context, req *CreateReservationR
 	if err != nil {
 		s.metrics.RecordReservationError()
 		if err == ErrInsufficientStock {
-			// Publish insufficient stock event
+			// Publish one inventory.insufficient per order
 			eventData := map[string]interface{}{
 				"order_id": req.OrderID.String(),
 				"items":    req.Items,
+				"reason":   "insufficient_stock",
 			}
 
 			dataBytes, _ := json.Marshal(eventData)
@@ -103,11 +104,11 @@ func (s *Service) CreateReservation(ctx context.Context, req *CreateReservationR
 				ctx,
 				"inventory.events",
 				req.OrderID.String(),
-				"stock.insufficient",
+				"inventory.insufficient",
 				json.RawMessage(dataBytes),
 				traceID,
 			); pubErr != nil {
-				s.logger.Error("failed to publish stock.insufficient event", zap.Error(pubErr))
+				s.logger.Error("failed to publish inventory.insufficient event", zap.Error(pubErr))
 			}
 
 			return nil, err
@@ -117,8 +118,9 @@ func (s *Service) CreateReservation(ctx context.Context, req *CreateReservationR
 
 	s.metrics.RecordReservation()
 
-	// Publish events for each reservation
+	// Build responses
 	responses := make([]*ReservationResponse, len(reservations))
+	reservationPayloads := make([]map[string]interface{}, 0, len(reservations))
 	for i, reservation := range reservations {
 		responses[i] = &ReservationResponse{
 			ID:        reservation.ID,
@@ -129,26 +131,28 @@ func (s *Service) CreateReservation(ctx context.Context, req *CreateReservationR
 			CreatedAt: reservation.CreatedAt,
 			UpdatedAt: reservation.UpdatedAt,
 		}
-
-		// Publish stock.reserved event
-		eventData := map[string]interface{}{
+		reservationPayloads = append(reservationPayloads, map[string]interface{}{
 			"reservation_id": reservation.ID.String(),
-			"order_id":       reservation.OrderID.String(),
 			"product_id":     reservation.ProductID.String(),
 			"qty":            reservation.Qty,
-		}
+		})
+	}
 
-		dataBytes, _ := json.Marshal(eventData)
-		if pubErr := s.kafkaProducer.Publish(
-			ctx,
-			"inventory.events",
-			reservation.OrderID.String(),
-			"stock.reserved",
-			json.RawMessage(dataBytes),
-			traceID,
-		); pubErr != nil {
-			s.logger.Error("failed to publish stock.reserved event", zap.Error(pubErr))
-		}
+	// Publish exactly one inventory.reserved per order
+	eventData := map[string]interface{}{
+		"order_id":      req.OrderID.String(),
+		"reservations":  reservationPayloads,
+	}
+	dataBytes, _ := json.Marshal(eventData)
+	if pubErr := s.kafkaProducer.Publish(
+		ctx,
+		"inventory.events",
+		req.OrderID.String(),
+		"inventory.reserved",
+		json.RawMessage(dataBytes),
+		traceID,
+	); pubErr != nil {
+		s.logger.Error("failed to publish inventory.reserved event", zap.Error(pubErr))
 	}
 
 	return responses, nil
@@ -192,13 +196,47 @@ func (s *Service) ReleaseReservation(ctx context.Context, id uuid.UUID, traceID 
 		ctx,
 		"inventory.events",
 		reservation.OrderID.String(),
-		"stock.released",
+		"inventory.released",
 		json.RawMessage(dataBytes),
 		traceID,
 	); err != nil {
-		s.logger.Error("failed to publish stock.released event", zap.Error(err))
+		s.logger.Error("failed to publish inventory.released event", zap.Error(err))
 	}
 
+	return nil
+}
+
+// HandleOrderTerminal releases reservations for order on order.failed / order.cancelled
+func (s *Service) HandleOrderTerminal(ctx context.Context, orderID uuid.UUID, sourceEvent, traceID string) error {
+	s.logger.Info("handling terminal order event, releasing reservations",
+		zap.String("order_id", orderID.String()),
+		zap.String("source_event", sourceEvent),
+	)
+
+	if err := s.repo.ReleaseReservationsByOrderID(ctx, orderID); err != nil {
+		s.logger.Error("failed to release reservations by order_id",
+			zap.String("order_id", orderID.String()),
+			zap.Error(err),
+		)
+		return err
+	}
+
+	eventData := map[string]interface{}{
+		"order_id":      orderID.String(),
+		"source_event":   sourceEvent,
+		"action":        "released_reservations",
+	}
+	dataBytes, _ := json.Marshal(eventData)
+	if err := s.kafkaProducer.Publish(
+		ctx,
+		"inventory.events",
+		orderID.String(),
+		"inventory.released",
+		json.RawMessage(dataBytes),
+		traceID,
+	); err != nil {
+		s.logger.Error("failed to publish inventory.released event", zap.Error(err))
+	}
 	return nil
 }
 

@@ -18,13 +18,14 @@ const (
 
 // Order represents an order entity
 type Order struct {
-	ID         uuid.UUID
-	UserID     uuid.UUID
-	Status     OrderStatus
-	TotalCents int
-	Items      []OrderItem
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	ID              uuid.UUID
+	UserID          uuid.UUID
+	Status          OrderStatus
+	TotalCents      int
+	LatestPaymentID uuid.UUID // from authorize; used for capture/refund
+	Items           []OrderItem
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 // OrderItem represents an item in an order
@@ -58,13 +59,14 @@ type OrderItemRequest struct {
 
 // OrderResponse represents the response for order operations
 type OrderResponse struct {
-	ID         uuid.UUID           `json:"id"`
-	UserID     uuid.UUID           `json:"user_id"`
-	Status     string              `json:"status"`
-	TotalCents int                 `json:"total_cents"`
-	Items      []OrderItemResponse `json:"items"`
-	CreatedAt  time.Time           `json:"created_at"`
-	UpdatedAt  time.Time           `json:"updated_at"`
+	ID               uuid.UUID           `json:"id"`
+	UserID           uuid.UUID           `json:"user_id"`
+	Status           string              `json:"status"`
+	TotalCents       int                 `json:"total_cents"`
+	LatestPaymentID  uuid.UUID           `json:"latest_payment_id,omitempty"`
+	Items            []OrderItemResponse `json:"items"`
+	CreatedAt        time.Time           `json:"created_at"`
+	UpdatedAt        time.Time           `json:"updated_at"`
 }
 
 // OrderItemResponse represents a single item in order response
@@ -91,13 +93,14 @@ func (o *Order) ToResponse() OrderResponse {
 	}
 
 	return OrderResponse{
-		ID:         o.ID,
-		UserID:     o.UserID,
-		Status:     string(o.Status),
-		TotalCents: o.TotalCents,
-		Items:      items,
-		CreatedAt:  o.CreatedAt,
-		UpdatedAt:  o.UpdatedAt,
+		ID:              o.ID,
+		UserID:          o.UserID,
+		Status:          string(o.Status),
+		TotalCents:      o.TotalCents,
+		LatestPaymentID: o.LatestPaymentID,
+		Items:           items,
+		CreatedAt:       o.CreatedAt,
+		UpdatedAt:       o.UpdatedAt,
 	}
 }
 

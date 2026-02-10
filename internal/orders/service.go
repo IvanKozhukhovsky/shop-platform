@@ -3,6 +3,7 @@ package orders
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,9 +15,9 @@ import (
 
 // PaymentClient interface for calling payments service
 type PaymentClient interface {
-	AuthorizePayment(ctx context.Context, orderID uuid.UUID, amountCents int) error
-	CapturePayment(ctx context.Context, orderID uuid.UUID, amountCents int) error
-	RefundPayment(ctx context.Context, orderID uuid.UUID, amountCents int) error
+	AuthorizePayment(ctx context.Context, orderID uuid.UUID, amountCents int) (paymentID uuid.UUID, err error)
+	CapturePayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error
+	RefundPayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error
 }
 
 // CatalogClient interface for calling catalog service
@@ -122,11 +123,12 @@ func (s *Service) CancelOrder(ctx context.Context, orderID uuid.UUID) error {
 		return err
 	}
 
-	if order.Status == OrderStatusConfirmed {
-		// Need to refund payment
-		if err := s.paymentClient.RefundPayment(ctx, orderID, order.TotalCents); err != nil {
+	if order.Status == OrderStatusConfirmed && order.LatestPaymentID != uuid.Nil {
+		// Need to refund payment by payment_id
+		if err := s.paymentClient.RefundPayment(ctx, order.LatestPaymentID, order.TotalCents); err != nil {
 			s.logger.Error("failed to refund payment",
 				zap.String("order_id", orderID.String()),
+				zap.String("payment_id", order.LatestPaymentID.String()),
 				zap.Error(err),
 			)
 			// Continue with cancellation even if refund fails
@@ -179,13 +181,13 @@ func (s *Service) HandleInventoryReserved(ctx context.Context, event *kafka.Even
 		return nil
 	}
 
-	// Authorize payment
-	if err := s.paymentClient.AuthorizePayment(ctx, orderID, order.TotalCents); err != nil {
+	// Authorize payment; store payment_id for capture/refund
+	paymentID, err := s.paymentClient.AuthorizePayment(ctx, orderID, order.TotalCents)
+	if err != nil {
 		s.logger.Error("failed to authorize payment",
 			zap.String("order_id", orderID.String()),
 			zap.Error(err),
 		)
-		// Mark order as failed
 		payload := map[string]interface{}{
 			"order_id": orderID.String(),
 			"reason":   "payment_authorization_failed",
@@ -194,11 +196,26 @@ func (s *Service) HandleInventoryReserved(ctx context.Context, event *kafka.Even
 			return fmt.Errorf("failed to update order status: %w", updateErr)
 		}
 		s.metrics.RecordOrderFailed()
+		// Do not poison the partition on non-retryable (4xx) downstream errors.
+		var httpErr *HTTPStatusError
+		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
+			return nil
+		}
 		return err
+	}
+
+	if err := s.repo.SetOrderPaymentID(ctx, orderID, paymentID); err != nil {
+		s.logger.Error("failed to save payment_id for order",
+			zap.String("order_id", orderID.String()),
+			zap.String("payment_id", paymentID.String()),
+			zap.Error(err),
+		)
+		return fmt.Errorf("failed to save payment_id: %w", err)
 	}
 
 	s.logger.Info("payment authorized",
 		zap.String("order_id", orderID.String()),
+		zap.String("payment_id", paymentID.String()),
 	)
 
 	return nil
@@ -261,10 +278,27 @@ func (s *Service) HandlePaymentAuthorized(ctx context.Context, event *kafka.Even
 		return fmt.Errorf("failed to get order: %w", err)
 	}
 
-	// Capture payment
-	if err := s.paymentClient.CapturePayment(ctx, orderID, order.TotalCents); err != nil {
+	// Capture payment by payment_id
+	if order.LatestPaymentID == uuid.Nil {
+		return fmt.Errorf("order has no payment_id for capture")
+	}
+	if err := s.paymentClient.CapturePayment(ctx, order.LatestPaymentID, order.TotalCents); err != nil {
+		// Capture failures can be *business* failures (e.g. 402 from PSP emulation).
+		// In that case, payments-service will emit payment.failed, and we must NOT block the partition.
+		var httpErr *HTTPStatusError
+		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
+			s.logger.Warn("capture payment returned non-retryable response; waiting for payment.failed event",
+				zap.String("order_id", orderID.String()),
+				zap.String("payment_id", order.LatestPaymentID.String()),
+				zap.Int("status_code", httpErr.StatusCode),
+				zap.ByteString("response_body", httpErr.Body),
+			)
+			return nil
+		}
+
 		s.logger.Error("failed to capture payment",
 			zap.String("order_id", orderID.String()),
+			zap.String("payment_id", order.LatestPaymentID.String()),
 			zap.Error(err),
 		)
 		return err
@@ -272,6 +306,7 @@ func (s *Service) HandlePaymentAuthorized(ctx context.Context, event *kafka.Even
 
 	s.logger.Info("payment captured",
 		zap.String("order_id", orderID.String()),
+		zap.String("payment_id", order.LatestPaymentID.String()),
 	)
 
 	return nil
