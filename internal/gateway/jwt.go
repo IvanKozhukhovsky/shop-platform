@@ -92,6 +92,10 @@ func (v *JWTValidator) Middleware() func(http.Handler) http.Handler {
 func (v *JWTValidator) respondUnauthorized(w http.ResponseWriter, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
-	w.Write([]byte(`{"error":"` + message + `"}`))
+	if _, err := w.Write([]byte(`{"error":"` + message + `"}`)); err != nil {
+		v.logger.Warn("failed to write unauthorized response",
+			zap.Error(err),
+		)
+	}
 }
 

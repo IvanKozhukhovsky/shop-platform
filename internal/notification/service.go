@@ -104,12 +104,22 @@ func (s *Service) sendNotification(ctx context.Context, delivery *Delivery) erro
 				)
 				// Обновляем статус в БД
 				errorMsg := err.Error()
-				s.repo.UpdateDeliveryStatus(ctx, webhookDelivery.ID, DeliveryStatusFailed, &errorMsg)
+				if updErr := s.repo.UpdateDeliveryStatus(ctx, webhookDelivery.ID, DeliveryStatusFailed, &errorMsg); updErr != nil {
+					s.logger.Error("failed to update webhook delivery status to failed",
+						zap.String("delivery_id", webhookDelivery.ID.String()),
+						zap.Error(updErr),
+					)
+				}
 				continue
 			}
 
 			// Успешная отправка
-			s.repo.UpdateDeliveryStatus(ctx, webhookDelivery.ID, DeliveryStatusSent, nil)
+			if updErr := s.repo.UpdateDeliveryStatus(ctx, webhookDelivery.ID, DeliveryStatusSent, nil); updErr != nil {
+				s.logger.Error("failed to update webhook delivery status to sent",
+					zap.String("delivery_id", webhookDelivery.ID.String()),
+					zap.Error(updErr),
+				)
+			}
 		}
 	}
 
@@ -223,7 +233,12 @@ func (s *Service) RetryFailedDeliveries(ctx context.Context) error {
 				continue
 			}
 
-			s.repo.UpdateDeliveryStatus(ctx, delivery.ID, DeliveryStatusDeadLetter, &errorMsg)
+			if updErr := s.repo.UpdateDeliveryStatus(ctx, delivery.ID, DeliveryStatusDeadLetter, &errorMsg); updErr != nil {
+				s.logger.Error("failed to update delivery status to dead_letter",
+					zap.String("delivery_id", delivery.ID.String()),
+					zap.Error(updErr),
+				)
+			}
 			s.metrics.RecordDeadLetter()
 			continue
 		}
@@ -233,12 +248,22 @@ func (s *Service) RetryFailedDeliveries(ctx context.Context) error {
 		time.Sleep(backoff)
 
 		s.metrics.RecordRetry()
-		s.repo.IncrementRetryCount(ctx, delivery.ID, "retrying")
+		if incErr := s.repo.IncrementRetryCount(ctx, delivery.ID, "retrying"); incErr != nil {
+			s.logger.Error("failed to increment retry count",
+				zap.String("delivery_id", delivery.ID.String()),
+				zap.Error(incErr),
+			)
+		}
 
 		err := s.sendNotification(ctx, delivery)
 		if err != nil {
 			errorMsg := err.Error()
-			s.repo.UpdateDeliveryStatus(ctx, delivery.ID, DeliveryStatusFailed, &errorMsg)
+			if updErr := s.repo.UpdateDeliveryStatus(ctx, delivery.ID, DeliveryStatusFailed, &errorMsg); updErr != nil {
+				s.logger.Error("failed to update delivery status to failed",
+					zap.String("delivery_id", delivery.ID.String()),
+					zap.Error(updErr),
+				)
+			}
 			s.logger.Warn("retry failed",
 				zap.String("delivery_id", delivery.ID.String()),
 				zap.Int("retry_count", delivery.RetryCount+1),

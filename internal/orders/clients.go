@@ -21,23 +21,21 @@ type HTTPPaymentClient struct {
 }
 
 // HTTPStatusError represents a non-2xx HTTP response from a downstream service.
-// It is used to distinguish retryable (5xx, network) errors from non-retryable (4xx) errors.
+// It allows callers to distinguish retryable (5xx/network) from non-retryable (most 4xx) errors.
 type HTTPStatusError struct {
 	StatusCode int
 	Body       []byte
 }
 
 func (e *HTTPStatusError) Error() string {
-	if len(e.Body) == 0 {
+	body := string(e.Body)
+	if len(body) > 200 {
+		body = body[:200] + "..."
+	}
+	if body == "" {
 		return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
 	}
-	// Avoid exploding logs with huge bodies.
-	const max = 200
-	body := e.Body
-	if len(body) > max {
-		body = append(append([]byte(nil), body[:max]...), []byte("...")...)
-	}
-	return fmt.Sprintf("unexpected status code: %d, body: %s", e.StatusCode, string(body))
+	return fmt.Sprintf("unexpected status code: %d, body: %s", e.StatusCode, body)
 }
 
 // NewHTTPPaymentClient creates a new HTTP payment client
@@ -59,7 +57,8 @@ func (c *HTTPPaymentClient) AuthorizePayment(ctx context.Context, orderID uuid.U
 		"currency":     "USD",
 	}
 
-	body, err := c.doRequest(ctx, "POST", "/api/v1/payments/authorize", reqBody)
+	idempotencyKey := "payments.authorize:" + orderID.String()
+	body, err := c.doRequest(ctx, "POST", "/api/v1/payments/authorize", reqBody, idempotencyKey)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -80,26 +79,28 @@ func (c *HTTPPaymentClient) AuthorizePayment(ctx context.Context, orderID uuid.U
 }
 
 // CapturePayment captures a payment by payment_id
-func (c *HTTPPaymentClient) CapturePayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error {
+func (c *HTTPPaymentClient) CapturePayment(ctx context.Context, paymentID uuid.UUID, _ int) error {
 	reqBody := map[string]interface{}{
 		"payment_id": paymentID.String(),
 	}
 
-	_, err := c.doRequest(ctx, "POST", "/api/v1/payments/capture", reqBody)
+	idempotencyKey := "payments.capture:" + paymentID.String()
+	_, err := c.doRequest(ctx, "POST", "/api/v1/payments/capture", reqBody, idempotencyKey)
 	return err
 }
 
 // RefundPayment refunds a payment by payment_id
-func (c *HTTPPaymentClient) RefundPayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error {
+func (c *HTTPPaymentClient) RefundPayment(ctx context.Context, paymentID uuid.UUID, _ int) error {
 	reqBody := map[string]interface{}{
 		"payment_id": paymentID.String(),
 	}
 
-	_, err := c.doRequest(ctx, "POST", "/api/v1/payments/refund", reqBody)
+	idempotencyKey := "payments.refund:" + paymentID.String()
+	_, err := c.doRequest(ctx, "POST", "/api/v1/payments/refund", reqBody, idempotencyKey)
 	return err
 }
 
-func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, body interface{}) ([]byte, error) {
+func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, body interface{}, idempotencyKey string) ([]byte, error) {
 	url := c.baseURL + path
 
 	var reqBody []byte
@@ -117,6 +118,9 @@ func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, 
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

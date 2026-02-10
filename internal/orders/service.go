@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"shop-platform/internal/common/kafka"
@@ -12,6 +13,12 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
+
+func isNonRetryableDownstreamStatus(code int) bool {
+	// Treat most 4xx as non-retryable to avoid poisoning Kafka partitions.
+	// Keep 408/429 retryable.
+	return code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
+}
 
 // PaymentClient interface for calling payments service
 type PaymentClient interface {
@@ -196,9 +203,14 @@ func (s *Service) HandleInventoryReserved(ctx context.Context, event *kafka.Even
 			return fmt.Errorf("failed to update order status: %w", updateErr)
 		}
 		s.metrics.RecordOrderFailed()
-		// Do not poison the partition on non-retryable (4xx) downstream errors.
+		// If payments returned a non-retryable 4xx (e.g. 402), don't poison the Kafka partition.
 		var httpErr *HTTPStatusError
-		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
+		if errors.As(err, &httpErr) && isNonRetryableDownstreamStatus(httpErr.StatusCode) {
+			s.logger.Warn("authorize payment returned non-retryable response; order marked failed",
+				zap.String("order_id", orderID.String()),
+				zap.Int("status_code", httpErr.StatusCode),
+				zap.ByteString("response_body", httpErr.Body),
+			)
 			return nil
 		}
 		return err
@@ -283,11 +295,11 @@ func (s *Service) HandlePaymentAuthorized(ctx context.Context, event *kafka.Even
 		return fmt.Errorf("order has no payment_id for capture")
 	}
 	if err := s.paymentClient.CapturePayment(ctx, order.LatestPaymentID, order.TotalCents); err != nil {
-		// Capture failures can be *business* failures (e.g. 402 from PSP emulation).
-		// In that case, payments-service will emit payment.failed, and we must NOT block the partition.
+		// Capture can fail with 4xx (e.g. 402) as a business outcome; payments will emit payment.failed.
+		// Do not block the partition: allow processing of subsequent payment.failed/payment.captured events.
 		var httpErr *HTTPStatusError
-		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
-			s.logger.Warn("capture payment returned non-retryable response; waiting for payment.failed event",
+		if errors.As(err, &httpErr) && isNonRetryableDownstreamStatus(httpErr.StatusCode) {
+			s.logger.Warn("capture returned non-retryable response; waiting for payment.failed/payment.captured event",
 				zap.String("order_id", orderID.String()),
 				zap.String("payment_id", order.LatestPaymentID.String()),
 				zap.Int("status_code", httpErr.StatusCode),

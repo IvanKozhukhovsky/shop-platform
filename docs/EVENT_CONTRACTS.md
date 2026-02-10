@@ -31,11 +31,12 @@
 
 ## 2. `inventory.events` (Producer: inventory-service)
 
-| eventType                | topic              | key / aggregate_id | Producer  | data (обязательные поля)                                                             | Consumer(ы)        | Действие                                    |
-| ------------------------ | ------------------ | ------------------ | --------- | ------------------------------------------------------------------------------------ | ------------------ | ------------------------------------------- |
-| `inventory.reserved`     | `inventory.events` | `order_id`         | inventory | `order_id`, `reservations:[{reservation_id, product_id, qty}]` *(или `items`)*       | orders             | orders → authorize payment (1 раз на заказ) |
-| `inventory.insufficient` | `inventory.events` | `order_id`         | inventory | `order_id`, `items`, `reason="insufficient_stock"`                                    | orders             | orders → `order.failed`                     |
-| `inventory.released`    | `inventory.events` | `order_id`         | inventory | `order_id`, `source_event`, `action="released_reservations"`                          | *(опц.)* reporting | отражение в отчётах                        |
+| eventType                         | topic              | key / aggregate_id | Producer  | data (обязательные поля)                                                             | Consumer(ы)        | Действие                                    |
+| --------------------------------- | ------------------ | ------------------ | --------- | ------------------------------------------------------------------------------------ | ------------------ | ------------------------------------------- |
+| `inventory.reserved`              | `inventory.events` | `order_id`         | inventory | `order_id`, `reservations:[{reservation_id, product_id, qty}]` *(или `items`)*       | orders             | orders → authorize payment (1 раз на заказ) |
+| `inventory.insufficient`          | `inventory.events` | `order_id`         | inventory | `order_id`, `items`, `reason="insufficient_stock"`                                    | orders             | orders → `order.failed`                     |
+| `inventory.released`              | `inventory.events` | `order_id`         | inventory | `order_id`, `source_event`, `action="released_reservations"`                          | *(опц.)* reporting | отражение в отчётах                        |
+| `inventory.reservation_released` | `inventory.events` | `order_id`         | inventory | `reservation_id`, `order_id`, `product_id`, `qty`                                     | *(опц.)* reporting | освобождение 1 резерва                      |
 
 Важно: **ровно одно** `inventory.reserved` на заказ, иначе orders будет делать authorize/capture несколько раз.
 

@@ -107,7 +107,11 @@ func (rl *RateLimiter) Middleware() func(http.Handler) http.Handler {
 				)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusTooManyRequests)
-				_, _ = w.Write([]byte(`{"error":"Rate limit exceeded"}`))
+				if _, err := w.Write([]byte(`{"error":"Rate limit exceeded"}`)); err != nil {
+					rl.logger.Warn("failed to write rate limit response",
+						zap.Error(err),
+					)
+				}
 				return
 			}
 

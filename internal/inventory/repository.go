@@ -184,7 +184,13 @@ func (r *Repository) ReleaseReservation(ctx context.Context, id uuid.UUID) error
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			r.logger.Warn("tx rollback failed",
+				zap.Error(rbErr),
+			)
+		}
+	}()
 
 	// Update reservation status
 	_, err = tx.Exec(
@@ -219,7 +225,13 @@ func (r *Repository) ReserveStockAtomically(ctx context.Context, productID uuid.
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			r.logger.Warn("tx rollback failed",
+				zap.Error(rbErr),
+			)
+		}
+	}()
 
 	// Check and reserve stock
 	var currentQty int
@@ -269,7 +281,13 @@ func (r *Repository) ReserveStockForOrder(ctx context.Context, orderID uuid.UUID
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			r.logger.Warn("tx rollback failed",
+				zap.Error(rbErr),
+			)
+		}
+	}()
 
 	var reservations []*Reservation
 

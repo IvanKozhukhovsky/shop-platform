@@ -185,7 +185,8 @@ func (s *Service) Refresh(ctx context.Context, req *RefreshRequest) (*RefreshRes
 	// Revoke old refresh token
 	err = s.repo.RevokeRefreshToken(ctx, tokenID)
 	if err != nil {
-		// Log error but don't fail the request
+		// Best-effort revoke: не валим refresh, даже если revoke не удался.
+		_ = err
 	}
 
 	expiresIn := int(s.config.JWTExpiration.Seconds())

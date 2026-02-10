@@ -62,8 +62,13 @@ func NewProxy(targetURL string, logger *zap.Logger) (*Proxy, error) {
 			zap.String("path", r.URL.Path),
 			zap.Error(err),
 		)
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
-		w.Write([]byte(`{"error":"Bad gateway"}`))
+		if _, wErr := w.Write([]byte(`{"error":"Bad gateway"}`)); wErr != nil {
+			logger.Warn("failed to write bad gateway response",
+				zap.Error(wErr),
+			)
+		}
 	}
 
 	return &Proxy{

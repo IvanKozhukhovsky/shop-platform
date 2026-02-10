@@ -196,11 +196,11 @@ func (s *Service) ReleaseReservation(ctx context.Context, id uuid.UUID, traceID 
 		ctx,
 		"inventory.events",
 		reservation.OrderID.String(),
-		"inventory.released",
+		"inventory.reservation_released",
 		json.RawMessage(dataBytes),
 		traceID,
 	); err != nil {
-		s.logger.Error("failed to publish inventory.released event", zap.Error(err))
+		s.logger.Error("failed to publish inventory.reservation_released event", zap.Error(err))
 	}
 
 	return nil
