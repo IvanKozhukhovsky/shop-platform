@@ -148,4 +148,3 @@ func (r *Repository) GetOrdersByStatus(ctx context.Context) ([]OrdersByStatus, e
 
 	return orders, rows.Err()
 }
-

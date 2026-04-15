@@ -67,4 +67,3 @@ func (m *Metrics) RecordOrderCancelled() {
 func (m *Metrics) RecordLatency(duration time.Duration) {
 	m.requestDuration.Observe(duration.Seconds())
 }
-

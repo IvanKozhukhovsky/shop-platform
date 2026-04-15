@@ -8,16 +8,16 @@ import (
 )
 
 type Metrics struct {
-	authorizeTotal      prometheus.Counter
-	authorizeSuccess    prometheus.Counter
-	authorizeFailure    prometheus.Counter
-	captureTotal        prometheus.Counter
-	captureSuccess      prometheus.Counter
-	captureFailure      prometheus.Counter
-	refundTotal         prometheus.Counter
-	refundSuccess       prometheus.Counter
-	refundFailure       prometheus.Counter
-	requestDuration     prometheus.Histogram
+	authorizeTotal   prometheus.Counter
+	authorizeSuccess prometheus.Counter
+	authorizeFailure prometheus.Counter
+	captureTotal     prometheus.Counter
+	captureSuccess   prometheus.Counter
+	captureFailure   prometheus.Counter
+	refundTotal      prometheus.Counter
+	refundSuccess    prometheus.Counter
+	refundFailure    prometheus.Counter
+	requestDuration  prometheus.Histogram
 }
 
 func NewMetrics() *Metrics {
@@ -105,4 +105,3 @@ func (m *Metrics) RecordRefundFailure() {
 func (m *Metrics) RecordLatency(duration time.Duration) {
 	m.requestDuration.Observe(duration.Seconds())
 }
-

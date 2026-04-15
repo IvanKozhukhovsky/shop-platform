@@ -240,4 +240,3 @@ func (r *Repository) CleanupExpiredIdempotencyKeys(ctx context.Context) error {
 
 	return nil
 }
-

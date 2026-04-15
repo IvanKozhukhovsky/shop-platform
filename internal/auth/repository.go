@@ -124,4 +124,3 @@ func (r *Repository) RevokeUserRefreshTokens(ctx context.Context, userID uuid.UU
 	)
 	return err
 }
-

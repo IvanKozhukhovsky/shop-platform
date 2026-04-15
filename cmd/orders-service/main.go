@@ -45,7 +45,7 @@ func main() {
 	if err != nil {
 		panic(fmt.Sprintf("failed to initialize logger: %v", err))
 	}
-	defer log.Sync()
+	defer common.SyncZapLogger(log)
 
 	log.Info("starting orders-service", zap.String("port", cfg.Port))
 
@@ -87,7 +87,7 @@ func main() {
 	if err != nil {
 		log.Fatal("failed to create Kafka producer", zap.Error(err))
 	}
-	defer producer.Close()
+	defer common.CloseAndLog(producer, log, "kafka producer")
 
 	// Verify Kafka connection
 	if err := producer.Ping(); err != nil {
@@ -115,7 +115,7 @@ func main() {
 	if err != nil {
 		log.Fatal("failed to create Kafka consumer", zap.Error(err))
 	}
-	defer consumer.Close()
+	defer common.CloseAndLog(consumer, log, "kafka consumer")
 
 	// Create event handler
 	eventHandler := func(ctx context.Context, event *kafka.Event) error {
@@ -173,32 +173,37 @@ func main() {
 	r.Handle("/metrics", promhttp.Handler())
 
 	// Health check
-	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok"}`))
+	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ok"}`)); err != nil {
+			log.Warn("failed to write health response", zap.Error(err))
+		}
 	})
 
 	// Readiness probe
 	r.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
 		if !ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"starting"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"starting"}`)); err != nil {
+				log.Warn("failed to write readiness response", zap.Error(err))
+			}
 			return
 		}
 		// Verify DB connection
 		if err := pool.Ping(r.Context()); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"not ready","reason":"database unavailable"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"not ready","reason":"database unavailable"}`)); err != nil {
+				log.Warn("failed to write database readiness response", zap.Error(err))
+			}
 			return
 		}
 		// Verify Kafka connection
 		if err := producer.Ping(); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"not ready","reason":"kafka unavailable"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"not ready","reason":"kafka unavailable"}`)); err != nil {
+				log.Warn("failed to write kafka readiness response", zap.Error(err))
+			}
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ready"}`))
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ready"}`)); err != nil {
+			log.Warn("failed to write readiness response", zap.Error(err))
+		}
 	})
 
 	// Register order routes

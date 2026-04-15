@@ -12,16 +12,16 @@ import (
 )
 
 var (
-	ErrUserExists      = errors.New("user already exists")
-	ErrInvalidPassword = errors.New("invalid password")
+	ErrUserExists          = errors.New("user already exists")
+	ErrInvalidPassword     = errors.New("invalid password")
 	ErrInvalidRefreshToken = errors.New("invalid or expired refresh token")
 )
 
 // Service handles business logic for authentication
 type Service struct {
-	repo      *Repository
-	jwt       *JWTService
-	config    *Config
+	repo   *Repository
+	jwt    *JWTService
+	config *Config
 }
 
 // Config holds service configuration
@@ -214,4 +214,3 @@ func (s *Service) GetMe(ctx context.Context, userID uuid.UUID) (*MeResponse, err
 		Role:   user.Role,
 	}, nil
 }
-

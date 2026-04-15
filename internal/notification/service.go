@@ -18,11 +18,11 @@ const (
 )
 
 type Service struct {
-	repo         *Repository
-	logger       *zap.Logger
-	metrics      *Metrics
-	httpClient   *http.Client
-	webhookURLs  []string // Список URL для отправки webhook'ов
+	repo        *Repository
+	logger      *zap.Logger
+	metrics     *Metrics
+	httpClient  *http.Client
+	webhookURLs []string // Список URL для отправки webhook'ов
 }
 
 func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, webhookURLs []string) *Service {
@@ -36,7 +36,7 @@ func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, webhookU
 }
 
 // ProcessOrderEvent обрабатывает событие заказа и создает уведомления
-func (s *Service) ProcessOrderEvent(ctx context.Context, eventType string, eventID string, aggregateID uuid.UUID, payload map[string]interface{}) error {
+func (s *Service) ProcessOrderEvent(ctx context.Context, eventType, eventID string, aggregateID uuid.UUID, payload map[string]interface{}) error {
 	s.metrics.RecordNotification(eventType)
 	start := time.Now()
 
@@ -203,7 +203,11 @@ func (s *Service) sendWebhook(ctx context.Context, delivery *Delivery) error {
 		s.metrics.RecordWebhookError()
 		return fmt.Errorf("failed to send webhook: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			s.logger.Warn("failed to close webhook response body", zap.Error(closeErr))
+		}
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		s.metrics.RecordWebhookError()
@@ -243,8 +247,11 @@ func (s *Service) RetryFailedDeliveries(ctx context.Context) error {
 			continue
 		}
 
-		// Экспоненциальная задержка
-		backoff := retryBackoffBase * time.Duration(1<<uint(delivery.RetryCount))
+		// Экспоненциальная задержка без потенциального переполнения при сдвиге.
+		backoff := retryBackoffBase
+		for i := 0; i < delivery.RetryCount && i < 10; i++ {
+			backoff *= 2
+		}
 		time.Sleep(backoff)
 
 		s.metrics.RecordRetry()
@@ -276,7 +283,7 @@ func (s *Service) RetryFailedDeliveries(ctx context.Context) error {
 }
 
 // SendTestWebhook отправляет тестовый webhook (для REST API)
-func (s *Service) SendTestWebhook(ctx context.Context, url string, payload map[string]interface{}) (bool, int, error) {
+func (s *Service) SendTestWebhook(ctx context.Context, url string, payload map[string]interface{}) (success bool, statusCode int, err error) {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return false, 0, fmt.Errorf("failed to marshal payload: %w", err)
@@ -293,10 +300,14 @@ func (s *Service) SendTestWebhook(ctx context.Context, url string, payload map[s
 	if err != nil {
 		return false, 0, fmt.Errorf("failed to send webhook: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			s.logger.Warn("failed to close test webhook response body", zap.Error(closeErr))
+		}
+	}()
 
-	statusCode := resp.StatusCode
-	success := statusCode >= 200 && statusCode < 300
+	statusCode = resp.StatusCode
+	success = statusCode >= 200 && statusCode < 300
 
 	if success {
 		s.metrics.RecordWebhookCall()
@@ -306,4 +317,3 @@ func (s *Service) SendTestWebhook(ctx context.Context, url string, payload map[s
 
 	return success, statusCode, nil
 }
-

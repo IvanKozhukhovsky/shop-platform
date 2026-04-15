@@ -8,14 +8,14 @@ import (
 )
 
 type Metrics struct {
-	notificationsTotal     prometheus.Counter
-	notificationsSent      prometheus.Counter
-	notificationsFailed    prometheus.Counter
+	notificationsTotal      prometheus.Counter
+	notificationsSent       prometheus.Counter
+	notificationsFailed     prometheus.Counter
 	notificationsDeadLetter prometheus.Counter
-	notificationDuration   prometheus.Histogram
-	webhookCallsTotal      prometheus.Counter
-	webhookErrorsTotal     prometheus.Counter
-	retriesTotal           prometheus.Counter
+	notificationDuration    prometheus.Histogram
+	webhookCallsTotal       prometheus.Counter
+	webhookErrorsTotal      prometheus.Counter
+	retriesTotal            prometheus.Counter
 }
 
 func NewMetrics() *Metrics {
@@ -87,4 +87,3 @@ func (m *Metrics) RecordWebhookError() {
 func (m *Metrics) RecordRetry() {
 	m.retriesTotal.Inc()
 }
-

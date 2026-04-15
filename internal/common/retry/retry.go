@@ -21,15 +21,15 @@ const (
 
 // Config конфигурация для ретраев
 type Config struct {
-	MaxAttempts      int
-	InitialDelay     time.Duration
-	MaxDelay         time.Duration
-	Multiplier       float64 // для exponential backoff
-	Strategy         BackoffStrategy
-	RetryableErrors  []error // ошибки, при которых нужно повторять
+	MaxAttempts        int
+	InitialDelay       time.Duration
+	MaxDelay           time.Duration
+	Multiplier         float64 // для exponential backoff
+	Strategy           BackoffStrategy
+	RetryableErrors    []error // ошибки, при которых нужно повторять
 	NonRetryableErrors []error // ошибки, при которых НЕ нужно повторять
-	LogAttempts      bool
-	Logger           *zap.Logger
+	LogAttempts        bool
+	Logger             *zap.Logger
 }
 
 // DefaultConfig возвращает конфигурацию по умолчанию
@@ -201,6 +201,3 @@ var (
 	ErrTimeout          = errors.New("timeout")
 	ErrConnectionLost   = errors.New("connection lost")
 )
-
-
-

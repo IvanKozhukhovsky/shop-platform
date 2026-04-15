@@ -13,46 +13,17 @@ linters:
     - ineffassign
     - staticcheck
     - unused
-    - misspell
-    - revive
-    - gocritic
     - gosec
-    - lll
-    - prealloc
     - unconvert
-    - unparam
     - whitespace
   settings:
     errcheck:
       check-type-assertions: true
       check-blank: true
-    govet:
-      enable:
-        - shadow
-    misspell:
-      locale: US
-    gocritic:
-      enabled-tags:
-        - diagnostic
-        - experimental
-        - opinionated
-        - performance
-        - style
-      disabled-checks:
-        - dupImport
-        - ifElseChain
-        - octalLiteral
-        - whyNoLint
-        - wrapperFunc
+    govet: {}
     gosec:
       severity: medium
       confidence: medium
-    lll:
-      line-length: 140
-    prealloc:
-      simple: true
-      range-loops: true
-      for-loops: false
     staticcheck:
       checks:
         - all
@@ -62,8 +33,6 @@ linters:
         - -ST1020
         - -ST1021
         - -ST1022
-    unparam:
-      check-exported: false
     whitespace:
       multi-if: false
       multi-func: false

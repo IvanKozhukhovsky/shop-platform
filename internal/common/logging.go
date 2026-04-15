@@ -28,4 +28,3 @@ func SetupLogger(level string) *slog.Logger {
 	handler := slog.NewJSONHandler(os.Stdout, opts)
 	return slog.New(handler)
 }
-

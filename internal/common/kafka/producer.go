@@ -37,7 +37,9 @@ func NewProducer(brokers []string, logger *zap.Logger) (*Producer, error) {
 
 	producer, err := sarama.NewSyncProducerFromClient(client)
 	if err != nil {
-		client.Close()
+		if closeErr := client.Close(); closeErr != nil {
+			logger.Warn("failed to close kafka client after producer creation error", zap.Error(closeErr))
+		}
 		return nil, err
 	}
 
@@ -50,7 +52,7 @@ func NewProducer(brokers []string, logger *zap.Logger) (*Producer, error) {
 
 // Publish publishes an event to Kafka topic
 func (p *Producer) Publish(ctx context.Context, topic, aggregateID, eventType string, data json.RawMessage, traceID string) error {
-	event, err := NewEvent(eventType, aggregateID, json.RawMessage(data), traceID)
+	event, err := NewEvent(eventType, aggregateID, data, traceID)
 	if err != nil {
 		return err
 	}

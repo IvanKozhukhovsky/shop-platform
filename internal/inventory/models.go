@@ -17,7 +17,7 @@ type Stock struct {
 type ReservationStatus string
 
 const (
-	ReservationStatusReserved   ReservationStatus = "reserved"
+	ReservationStatusReserved  ReservationStatus = "reserved"
 	ReservationStatusReleased  ReservationStatus = "released"
 	ReservationStatusCommitted ReservationStatus = "committed"
 )
@@ -47,8 +47,8 @@ type AdjustStockResponse struct {
 
 // CreateReservationRequest represents request to create a reservation
 type CreateReservationRequest struct {
-	OrderID   uuid.UUID                  `json:"order_id"`
-	Items     []ReservationItemRequest    `json:"items"`
+	OrderID uuid.UUID                `json:"order_id"`
+	Items   []ReservationItemRequest `json:"items"`
 }
 
 // ReservationItemRequest represents a single item in reservation request
@@ -59,13 +59,13 @@ type ReservationItemRequest struct {
 
 // ReservationResponse represents response for reservation operations
 type ReservationResponse struct {
-	ID        uuid.UUID          `json:"id"`
-	OrderID   uuid.UUID          `json:"order_id"`
-	ProductID uuid.UUID          `json:"product_id"`
-	Qty       int                `json:"qty"`
-	Status    string             `json:"status"`
-	CreatedAt time.Time          `json:"created_at"`
-	UpdatedAt time.Time          `json:"updated_at"`
+	ID        uuid.UUID `json:"id"`
+	OrderID   uuid.UUID `json:"order_id"`
+	ProductID uuid.UUID `json:"product_id"`
+	Qty       int       `json:"qty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // ErrorResponse represents an error response
@@ -96,4 +96,3 @@ type OrderCreatedEventData struct {
 	} `json:"items"`
 	TotalCents int `json:"total_cents"`
 }
-

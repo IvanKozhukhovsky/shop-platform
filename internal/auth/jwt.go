@@ -23,9 +23,9 @@ type JWTClaims struct {
 
 // JWTService handles JWT operations
 type JWTService struct {
-	secret         []byte
-	refreshSecret  []byte
-	expiration     time.Duration
+	secret            []byte
+	refreshSecret     []byte
+	expiration        time.Duration
 	refreshExpiration time.Duration
 }
 
@@ -119,4 +119,3 @@ func (s *JWTService) ValidateRefreshToken(tokenString string) (*JWTClaims, error
 
 	return nil, ErrInvalidToken
 }
-

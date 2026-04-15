@@ -215,4 +215,3 @@ func (r *Repository) MarkOutboxRecordProcessed(ctx context.Context, id int64) er
 	)
 	return err
 }
-

@@ -13,6 +13,8 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+
+	"shop-platform/internal/common"
 )
 
 var (
@@ -256,9 +258,9 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) respondJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(data)
+	if err := common.EncodeJSON(w, status, data); err != nil {
+		h.logger.Error("failed to encode response", "error", err)
+	}
 }
 
 func (h *Handler) respondError(w http.ResponseWriter, status int, message string, span trace.Span) {

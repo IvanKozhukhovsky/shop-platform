@@ -8,8 +8,8 @@ import (
 )
 
 type Metrics struct {
-	requestsTotal        *prometheus.CounterVec
-	dbQueryDuration      *prometheus.HistogramVec
+	requestsTotal   *prometheus.CounterVec
+	dbQueryDuration *prometheus.HistogramVec
 }
 
 func NewMetrics() *Metrics {
@@ -39,4 +39,3 @@ func (m *Metrics) RecordRequest(method, endpoint, status string) {
 func (m *Metrics) RecordDBQueryDuration(operation string, duration time.Duration) {
 	m.dbQueryDuration.WithLabelValues(operation).Observe(duration.Seconds())
 }
-

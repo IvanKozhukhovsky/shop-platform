@@ -36,11 +36,11 @@ func LoadConfig() *Config {
 	}
 
 	// JWT expiration: default 1 hour
-	jwtExpMinutes, _ := strconv.Atoi(getEnv("JWT_EXPIRATION_MINUTES", "60"))
+	jwtExpMinutes := mustAtoiEnv("JWT_EXPIRATION_MINUTES", "60")
 	jwtExpiration := time.Duration(jwtExpMinutes) * time.Minute
 
 	// Refresh token expiration: default 7 days
-	refreshExpDays, _ := strconv.Atoi(getEnv("REFRESH_EXPIRATION_DAYS", "7"))
+	refreshExpDays := mustAtoiEnv("REFRESH_EXPIRATION_DAYS", "7")
 	refreshExpiration := time.Duration(refreshExpDays) * 24 * time.Hour
 
 	logLevel := getEnv("LOG_LEVEL", "info")
@@ -63,3 +63,11 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
+func mustAtoiEnv(key, defaultValue string) int {
+	value := getEnv(key, defaultValue)
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		panic("invalid integer value for " + key + ": " + value)
+	}
+	return parsed
+}

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,7 +17,7 @@ import (
 
 // HTTPPaymentClient implements PaymentClient using HTTP
 type HTTPPaymentClient struct {
-	baseURL    string
+	baseURL    *url.URL
 	httpClient *http.Client
 	logger     *zap.Logger
 }
@@ -41,11 +43,9 @@ func (e *HTTPStatusError) Error() string {
 // NewHTTPPaymentClient creates a new HTTP payment client
 func NewHTTPPaymentClient(baseURL string, logger *zap.Logger) *HTTPPaymentClient {
 	return &HTTPPaymentClient{
-		baseURL: baseURL,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-		logger: logger,
+		baseURL:    mustParseBaseURL(baseURL),
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+		logger:     logger,
 	}
 }
 
@@ -101,7 +101,7 @@ func (c *HTTPPaymentClient) RefundPayment(ctx context.Context, paymentID uuid.UU
 }
 
 func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, body interface{}, idempotencyKey string) ([]byte, error) {
-	url := c.baseURL + path
+	requestURL := c.baseURL.ResolveReference(&url.URL{Path: path})
 
 	var reqBody []byte
 	var err error
@@ -112,7 +112,8 @@ func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, 
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(reqBody))
+	//nolint:gosec // The downstream base URL comes from trusted service configuration and is validated in mustParseBaseURL.
+	req, err := http.NewRequestWithContext(ctx, method, requestURL.String(), bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -122,13 +123,21 @@ func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, 
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 	}
 
+	//nolint:gosec // The request target is restricted to a validated internal service base URL.
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			c.logger.Warn("failed to close payment response body", zap.Error(closeErr))
+		}
+	}()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: respBody}
 	}
@@ -138,7 +147,7 @@ func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, 
 
 // HTTPCatalogClient implements CatalogClient using HTTP
 type HTTPCatalogClient struct {
-	baseURL    string
+	baseURL    *url.URL
 	httpClient *http.Client
 	logger     *zap.Logger
 }
@@ -146,28 +155,32 @@ type HTTPCatalogClient struct {
 // NewHTTPCatalogClient creates a new HTTP catalog client
 func NewHTTPCatalogClient(baseURL string, logger *zap.Logger) *HTTPCatalogClient {
 	return &HTTPCatalogClient{
-		baseURL: baseURL,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-		logger: logger,
+		baseURL:    mustParseBaseURL(baseURL),
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+		logger:     logger,
 	}
 }
 
 // GetProductPrice gets product price
 func (c *HTTPCatalogClient) GetProductPrice(ctx context.Context, productID uuid.UUID) (int, error) {
-	url := c.baseURL + "/api/v1/products/" + productID.String()
+	requestURL := c.baseURL.ResolveReference(&url.URL{Path: "/api/v1/products/" + productID.String()})
 
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	//nolint:gosec // The downstream base URL comes from trusted service configuration and is validated in mustParseBaseURL.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), http.NoBody)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create request: %w", err)
 	}
 
+	//nolint:gosec // The request target is restricted to a validated internal service base URL.
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			c.logger.Warn("failed to close catalog response body", zap.Error(closeErr))
+		}
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
@@ -184,3 +197,16 @@ func (c *HTTPCatalogClient) GetProductPrice(ctx context.Context, productID uuid.
 	return product.PriceCents, nil
 }
 
+func mustParseBaseURL(raw string) *url.URL {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		panic(fmt.Sprintf("invalid downstream base URL %q: %v", raw, err))
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		panic(fmt.Sprintf("unsupported downstream URL scheme for %q", raw))
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		panic(fmt.Sprintf("downstream URL host is required for %q", raw))
+	}
+	return parsed
+}

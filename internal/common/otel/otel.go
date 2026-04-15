@@ -43,4 +43,3 @@ func SetupTracer(ctx context.Context, service, endpoint string) (func(context.Co
 
 	return tp.Shutdown, nil
 }
-

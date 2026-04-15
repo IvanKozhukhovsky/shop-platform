@@ -77,7 +77,7 @@ type ErrorResponse struct {
 
 // IdempotencyRecord represents a record for idempotency key
 type IdempotencyRecord struct {
-	Key           string
+	Key            string
 	ResponseStatus int
 	ResponseBody   []byte
 	CreatedAt      time.Time
@@ -93,4 +93,3 @@ type OutboxRecord struct {
 	CreatedAt   time.Time
 	ProcessedAt *time.Time
 }
-

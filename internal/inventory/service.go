@@ -6,8 +6,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"shop-platform/internal/common/kafka"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/kafka"
 )
 
 type Service struct {
@@ -48,15 +49,17 @@ func (s *Service) AdjustStock(ctx context.Context, req *AdjustStockRequest, idem
 		"qty":        stock.Qty,
 	}
 
-		dataBytes, _ := json.Marshal(eventData)
-		if err := s.kafkaProducer.Publish(
-			ctx,
-			"inventory.events",
-			stock.ProductID.String(),
-			"inventory.adjusted",
-			json.RawMessage(dataBytes),
-			traceID,
-		); err != nil {
+	dataBytes, err := json.Marshal(eventData)
+	if err != nil {
+		s.logger.Error("failed to marshal inventory.adjusted event", zap.Error(err))
+	} else if err := s.kafkaProducer.Publish(
+		ctx,
+		"inventory.events",
+		stock.ProductID.String(),
+		"inventory.adjusted",
+		json.RawMessage(dataBytes),
+		traceID,
+	); err != nil {
 		s.logger.Error("failed to publish inventory.adjusted event", zap.Error(err))
 		// Don't fail the request if event publishing fails
 	}
@@ -99,8 +102,10 @@ func (s *Service) CreateReservation(ctx context.Context, req *CreateReservationR
 				"reason":   "insufficient_stock",
 			}
 
-			dataBytes, _ := json.Marshal(eventData)
-			if pubErr := s.kafkaProducer.Publish(
+			dataBytes, marshalErr := json.Marshal(eventData)
+			if marshalErr != nil {
+				s.logger.Error("failed to marshal inventory.insufficient event", zap.Error(marshalErr))
+			} else if pubErr := s.kafkaProducer.Publish(
 				ctx,
 				"inventory.events",
 				req.OrderID.String(),
@@ -140,11 +145,13 @@ func (s *Service) CreateReservation(ctx context.Context, req *CreateReservationR
 
 	// Publish exactly one inventory.reserved per order
 	eventData := map[string]interface{}{
-		"order_id":      req.OrderID.String(),
-		"reservations":  reservationPayloads,
+		"order_id":     req.OrderID.String(),
+		"reservations": reservationPayloads,
 	}
-	dataBytes, _ := json.Marshal(eventData)
-	if pubErr := s.kafkaProducer.Publish(
+	dataBytes, err := json.Marshal(eventData)
+	if err != nil {
+		s.logger.Error("failed to marshal inventory.reserved event", zap.Error(err))
+	} else if pubErr := s.kafkaProducer.Publish(
 		ctx,
 		"inventory.events",
 		req.OrderID.String(),
@@ -191,8 +198,10 @@ func (s *Service) ReleaseReservation(ctx context.Context, id uuid.UUID, traceID 
 		"qty":            reservation.Qty,
 	}
 
-	dataBytes, _ := json.Marshal(eventData)
-	if err := s.kafkaProducer.Publish(
+	dataBytes, err := json.Marshal(eventData)
+	if err != nil {
+		s.logger.Error("failed to marshal inventory.reservation_released event", zap.Error(err))
+	} else if err := s.kafkaProducer.Publish(
 		ctx,
 		"inventory.events",
 		reservation.OrderID.String(),
@@ -222,12 +231,14 @@ func (s *Service) HandleOrderTerminal(ctx context.Context, orderID uuid.UUID, so
 	}
 
 	eventData := map[string]interface{}{
-		"order_id":      orderID.String(),
-		"source_event":   sourceEvent,
-		"action":        "released_reservations",
+		"order_id":     orderID.String(),
+		"source_event": sourceEvent,
+		"action":       "released_reservations",
 	}
-	dataBytes, _ := json.Marshal(eventData)
-	if err := s.kafkaProducer.Publish(
+	dataBytes, err := json.Marshal(eventData)
+	if err != nil {
+		s.logger.Error("failed to marshal inventory.released event", zap.Error(err))
+	} else if err := s.kafkaProducer.Publish(
 		ctx,
 		"inventory.events",
 		orderID.String(),
@@ -283,4 +294,3 @@ func (s *Service) HandleOrderCreated(ctx context.Context, eventData *OrderCreate
 
 	return nil
 }
-

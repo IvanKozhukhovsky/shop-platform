@@ -97,15 +97,7 @@ func (s *Service) ListProducts(ctx context.Context, params ListProductsParams) (
 
 	productResponses := make([]ProductResponse, len(products))
 	for i, p := range products {
-		productResponses[i] = ProductResponse{
-			ID:         p.ID,
-			SKU:        p.SKU,
-			Name:       p.Name,
-			PriceCents: p.PriceCents,
-			Enabled:    p.Enabled,
-			CreatedAt:  p.CreatedAt,
-			UpdatedAt:  p.UpdatedAt,
-		}
+		productResponses[i] = ProductResponse(p)
 	}
 
 	return &ListProductsResponse{
