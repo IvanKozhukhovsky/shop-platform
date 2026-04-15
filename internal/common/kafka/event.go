@@ -40,4 +40,3 @@ func NewEvent(eventType, aggregateID string, data interface{}, traceID string) (
 func (e *Event) ToJSON() ([]byte, error) {
 	return json.Marshal(e)
 }
-

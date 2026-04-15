@@ -211,4 +211,3 @@ func TestRepository_RevokeRefreshToken(t *testing.T) {
 		t.Error("Expected token to be revoked")
 	}
 }
-

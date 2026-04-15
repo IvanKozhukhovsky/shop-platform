@@ -7,8 +7,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"shop-platform/internal/common/idempotency"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/idempotency"
 )
 
 type Handler struct {
@@ -20,10 +21,10 @@ type Handler struct {
 
 func NewHandler(service *Service, logger *zap.Logger, idempotencyStore *idempotency.PostgresStore) *Handler {
 	return &Handler{
-		service:         service,
-		logger:          logger,
+		service:          service,
+		logger:           logger,
 		idempotencyStore: idempotencyStore,
-		idempotency:     idempotency.NewHandler(idempotencyStore, logger, 24*3600*time.Second), // 24 hours TTL
+		idempotency:      idempotency.NewHandler(idempotencyStore, logger, 24*3600*time.Second), // 24 hours TTL
 	}
 }
 
@@ -54,11 +55,12 @@ func (h *Handler) AdjustStock(w http.ResponseWriter, r *http.Request) {
 	if idempotencyKey != "" {
 		// Execute with idempotency
 		result, idempErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
-			resp, err := h.service.AdjustStock(r.Context(), &req, idempotencyKey, traceID)
-			if err != nil {
-				return nil, err
+			serviceResp, serviceErr := h.service.AdjustStock(r.Context(), &req, idempotencyKey, traceID)
+			if serviceErr != nil {
+				return nil, serviceErr
 			}
-			return json.Marshal(resp)
+			resp = serviceResp
+			return json.Marshal(serviceResp)
 		})
 
 		if idempErr != nil {
@@ -76,7 +78,7 @@ func (h *Handler) AdjustStock(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if err := json.Unmarshal(result, &resp); err != nil {
+		if unmarshalErr := json.Unmarshal(result, &resp); unmarshalErr != nil {
 			h.respondError(w, http.StatusInternalServerError, "Internal server error")
 			return
 		}
@@ -117,11 +119,12 @@ func (h *Handler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 	if idempotencyKey != "" {
 		// Execute with idempotency
 		result, idempErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
-			resp, err := h.service.CreateReservation(r.Context(), &req, idempotencyKey, traceID)
-			if err != nil {
-				return nil, err
+			serviceResp, serviceErr := h.service.CreateReservation(r.Context(), &req, idempotencyKey, traceID)
+			if serviceErr != nil {
+				return nil, serviceErr
 			}
-			return json.Marshal(resp)
+			resp = serviceResp
+			return json.Marshal(serviceResp)
 		})
 
 		if idempErr != nil {
@@ -139,7 +142,7 @@ func (h *Handler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if err := json.Unmarshal(result, &resp); err != nil {
+		if unmarshalErr := json.Unmarshal(result, &resp); unmarshalErr != nil {
 			h.respondError(w, http.StatusInternalServerError, "Internal server error")
 			return
 		}
@@ -211,4 +214,3 @@ func (h *Handler) respondJSON(w http.ResponseWriter, status int, data interface{
 func (h *Handler) respondError(w http.ResponseWriter, status int, message string) {
 	h.respondJSON(w, status, ErrorResponse{Error: message})
 }
-

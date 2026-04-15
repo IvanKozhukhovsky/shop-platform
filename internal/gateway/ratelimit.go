@@ -36,7 +36,7 @@ func NewRateLimiter(rps int, _ int, logger *zap.Logger) *RateLimiter {
 		rdb := redis.NewClient(&redis.Options{
 			Addr: redisAddr,
 		})
-		
+
 		// Test connection
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := rdb.Ping(ctx).Err(); err != nil {

@@ -8,16 +8,16 @@ import (
 )
 
 type Metrics struct {
-	adjustStockTotal          prometheus.Counter
-	adjustStockErrors         prometheus.Counter
-	adjustStockDuration       prometheus.Histogram
-	reservationTotal          prometheus.Counter
-	reservationErrors         prometheus.Counter
-	reservationDuration       prometheus.Histogram
-	releaseReservationTotal   prometheus.Counter
-	releaseReservationErrors  prometheus.Counter
+	adjustStockTotal           prometheus.Counter
+	adjustStockErrors          prometheus.Counter
+	adjustStockDuration        prometheus.Histogram
+	reservationTotal           prometheus.Counter
+	reservationErrors          prometheus.Counter
+	reservationDuration        prometheus.Histogram
+	releaseReservationTotal    prometheus.Counter
+	releaseReservationErrors   prometheus.Counter
 	releaseReservationDuration prometheus.Histogram
-	stockQty                  *prometheus.GaugeVec
+	stockQty                   *prometheus.GaugeVec
 }
 
 func NewMetrics() *Metrics {
@@ -107,4 +107,3 @@ func (m *Metrics) RecordReleaseReservationDuration(duration time.Duration) {
 func (m *Metrics) UpdateStockQty(productID string, qty int) {
 	m.stockQty.WithLabelValues(productID).Set(float64(qty))
 }
-

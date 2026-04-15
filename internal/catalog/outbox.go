@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"shop-platform/internal/common/kafka"
+
 	"go.uber.org/zap"
 )
 
@@ -158,4 +159,3 @@ func (w *OutboxWorker) publishEvent(ctx context.Context, event OutboxRecord) err
 
 	return nil
 }
-

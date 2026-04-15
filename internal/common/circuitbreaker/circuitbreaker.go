@@ -21,12 +21,12 @@ const (
 
 // Config конфигурация circuit breaker
 type Config struct {
-	FailureThreshold    int           // порог ошибок для открытия
-	SuccessThreshold    int           // порог успешных запросов для закрытия (из half-open)
-	Timeout             time.Duration // время ожидания в состоянии open перед переходом в half-open
-	MinRequests         int           // минимальное количество запросов для оценки состояния
-	ErrorRateThreshold  float64       // порог процента ошибок (0.0 - 1.0)
-	Logger              *zap.Logger
+	FailureThreshold   int           // порог ошибок для открытия
+	SuccessThreshold   int           // порог успешных запросов для закрытия (из half-open)
+	Timeout            time.Duration // время ожидания в состоянии open перед переходом в half-open
+	MinRequests        int           // минимальное количество запросов для оценки состояния
+	ErrorRateThreshold float64       // порог процента ошибок (0.0 - 1.0)
+	Logger             *zap.Logger
 }
 
 // DefaultConfig возвращает конфигурацию по умолчанию
@@ -42,13 +42,13 @@ func DefaultConfig() Config {
 
 // CircuitBreaker реализует паттерн circuit breaker
 type CircuitBreaker struct {
-	config         Config
-	state          State
-	failures       int
-	successes      int
-	requests       int
+	config          Config
+	state           State
+	failures        int
+	successes       int
+	requests        int
 	lastFailureTime time.Time
-	mu             sync.RWMutex
+	mu              sync.RWMutex
 }
 
 // NewCircuitBreaker создает новый circuit breaker
@@ -236,10 +236,10 @@ func (cb *CircuitBreaker) GetStats() Stats {
 	cb.mu.RLock()
 	defer cb.mu.RUnlock()
 	return Stats{
-		State:    cb.state,
-		Failures: cb.failures,
+		State:     cb.state,
+		Failures:  cb.failures,
 		Successes: cb.successes,
-		Requests: cb.requests,
+		Requests:  cb.requests,
 	}
 }
 
@@ -250,6 +250,3 @@ type Stats struct {
 	Successes int
 	Requests  int
 }
-
-
-

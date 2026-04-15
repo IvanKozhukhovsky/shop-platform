@@ -45,14 +45,7 @@ func main() {
 	if err != nil {
 		panic(fmt.Sprintf("failed to initialize logger: %v", err))
 	}
-	defer func() {
-		if err := log.Sync(); err != nil {
-			// многие среды возвращают "invalid argument" — при желании можно отфильтровать syscall-ошибки
-			// if !errors.Is(err, syscall.ENOTTY) && !errors.Is(err, syscall.EINVAL) {
-			//     log.Error("zap logger sync failed", zap.Error(err))
-			// }
-		}
-	}()
+	defer common.SyncZapLogger(log)
 
 	log.Info("starting payments-service", zap.String("port", cfg.Port))
 
@@ -103,7 +96,7 @@ func main() {
 	if err != nil {
 		log.Fatal("failed to create Kafka producer", zap.Error(err))
 	}
-	defer kafkaProducer.Close()
+	defer common.CloseAndLog(kafkaProducer, log, "kafka producer")
 
 	// Verify Kafka connection
 	if err := kafkaProducer.Ping(); err != nil {
@@ -173,31 +166,36 @@ func main() {
 
 	// Health
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ok"}`)); err != nil {
+			log.Warn("failed to write health response", zap.Error(err))
+		}
 	})
 
 	// Readiness probe
 	r.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
 		if !ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"status":"starting"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"starting"}`)); err != nil {
+				log.Warn("failed to write readiness response", zap.Error(err))
+			}
 			return
 		}
 		// Verify DB connection
 		if err := pool.Ping(r.Context()); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"status":"not ready","reason":"database unavailable"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"not ready","reason":"database unavailable"}`)); err != nil {
+				log.Warn("failed to write database readiness response", zap.Error(err))
+			}
 			return
 		}
 		// Verify Kafka connection
 		if err := kafkaProducer.Ping(); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"status":"not ready","reason":"kafka unavailable"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"not ready","reason":"kafka unavailable"}`)); err != nil {
+				log.Warn("failed to write kafka readiness response", zap.Error(err))
+			}
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ready"}`))
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ready"}`)); err != nil {
+			log.Warn("failed to write readiness response", zap.Error(err))
+		}
 	})
 
 	// Маршруты платежей
@@ -298,7 +296,6 @@ func loadConfig() *config {
 	}
 
 	jaegerEndpoint := os.Getenv("JAEGER_ENDPOINT")
-
 	return &config{
 		Port:               port,
 		DBURL:              dbURL,
@@ -311,4 +308,3 @@ func loadConfig() *config {
 		JaegerEndpoint:     jaegerEndpoint,
 	}
 }
-

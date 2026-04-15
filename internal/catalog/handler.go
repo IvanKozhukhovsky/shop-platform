@@ -107,9 +107,9 @@ func (h *Handler) GetProduct(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) ListProducts(w http.ResponseWriter, r *http.Request) {
 	params := ListProductsParams{
-		Page:     1,
-		PageSize: 20,
-		SortBy:   "created_at",
+		Page:      1,
+		PageSize:  20,
+		SortBy:    "created_at",
 		SortOrder: "desc",
 	}
 
@@ -242,4 +242,3 @@ func (h *Handler) respondError(w http.ResponseWriter, status int, message string
 func (h *Handler) recordRequest(method, endpoint, status string) {
 	h.metrics.RecordRequest(method, endpoint, status)
 }
-

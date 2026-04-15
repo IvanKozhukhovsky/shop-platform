@@ -107,26 +107,30 @@ func main() {
 	}))
 
 	// Health check
-	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok"}`))
+	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ok"}`)); err != nil {
+			logger.Error("Failed to write health response", "error", err)
+		}
 	})
 
 	// Readiness probe
 	r.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
 		if !ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"starting"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"starting"}`)); err != nil {
+				logger.Error("Failed to write readiness response", "error", err)
+			}
 			return
 		}
 		// Verify DB connection is still alive
 		if err := db.Ping(r.Context()); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"not ready","reason":"database unavailable"}`))
+			if err := common.WriteJSONBytes(w, http.StatusServiceUnavailable, []byte(`{"status":"not ready","reason":"database unavailable"}`)); err != nil {
+				logger.Error("Failed to write readiness response", "error", err)
+			}
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ready"}`))
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ready"}`)); err != nil {
+			logger.Error("Failed to write readiness response", "error", err)
+		}
 	})
 
 	// Metrics endpoint
@@ -170,4 +174,3 @@ func main() {
 
 	logger.Info("Server stopped")
 }
-

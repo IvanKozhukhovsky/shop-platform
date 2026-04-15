@@ -207,4 +207,3 @@ func TestService_GetMe(t *testing.T) {
 		t.Errorf("Expected user ID %s, got %s", user.ID, resp.UserID)
 	}
 }
-

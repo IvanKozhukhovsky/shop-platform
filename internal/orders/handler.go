@@ -8,6 +8,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common"
 )
 
 // Handler handles HTTP requests for orders
@@ -132,14 +134,11 @@ func (h *Handler) CancelOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) respondJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(data)
+	if err := common.EncodeJSON(w, status, data); err != nil {
+		h.logger.Error("failed to encode response", zap.Error(err))
+	}
 }
 
 func (h *Handler) respondError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(ErrorResponse{Error: message})
+	h.respondJSON(w, status, ErrorResponse{Error: message})
 }
-

@@ -53,12 +53,12 @@ type ListProductsResponse struct {
 
 // ListProductsParams represents query parameters for listing products
 type ListProductsParams struct {
-	Page     int
-	PageSize int
-	SortBy   string // "name", "price", "created_at"
+	Page      int
+	PageSize  int
+	SortBy    string // "name", "price", "created_at"
 	SortOrder string // "asc", "desc"
-	Enabled  *bool
-	Search   string // search by name or SKU
+	Enabled   *bool
+	Search    string // search by name or SKU
 }
 
 // ErrorResponse represents an error response
@@ -90,4 +90,3 @@ type ProductDeletedEventData struct {
 	SKU       string    `json:"sku"`
 	DeletedAt time.Time `json:"deleted_at"`
 }
-

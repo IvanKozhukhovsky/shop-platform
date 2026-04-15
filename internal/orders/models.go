@@ -38,11 +38,11 @@ type OrderItem struct {
 
 // OutboxRecord represents a record in the outbox table
 type OutboxRecord struct {
-	ID         int64
-	Aggregate  string
-	EventType  string
-	Payload    []byte
-	CreatedAt  time.Time
+	ID          int64
+	Aggregate   string
+	EventType   string
+	Payload     []byte
+	CreatedAt   time.Time
 	ProcessedAt *time.Time
 }
 
@@ -59,14 +59,14 @@ type OrderItemRequest struct {
 
 // OrderResponse represents the response for order operations
 type OrderResponse struct {
-	ID               uuid.UUID           `json:"id"`
-	UserID           uuid.UUID           `json:"user_id"`
-	Status           string              `json:"status"`
-	TotalCents       int                 `json:"total_cents"`
-	LatestPaymentID  uuid.UUID           `json:"latest_payment_id,omitempty"`
-	Items            []OrderItemResponse `json:"items"`
-	CreatedAt        time.Time           `json:"created_at"`
-	UpdatedAt        time.Time           `json:"updated_at"`
+	ID              uuid.UUID           `json:"id"`
+	UserID          uuid.UUID           `json:"user_id"`
+	Status          string              `json:"status"`
+	TotalCents      int                 `json:"total_cents"`
+	LatestPaymentID uuid.UUID           `json:"latest_payment_id,omitempty"`
+	Items           []OrderItemResponse `json:"items"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
 }
 
 // OrderItemResponse represents a single item in order response
@@ -103,4 +103,3 @@ func (o *Order) ToResponse() OrderResponse {
 		UpdatedAt:       o.UpdatedAt,
 	}
 }
-

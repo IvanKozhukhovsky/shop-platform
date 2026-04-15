@@ -203,4 +203,3 @@ func GetIdempotencyKeyFromHeader(headerValue string) string {
 	// В реальном проекте можно добавить валидацию формата ключа
 	return headerValue
 }
-

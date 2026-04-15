@@ -96,4 +96,3 @@ func OTELHTTPMiddleware(serviceName string) func(http.Handler) http.Handler {
 		})
 	}
 }
-

@@ -25,16 +25,16 @@ type ServiceEndpoints struct {
 }
 
 const (
-	defaultPort           = "8080"
-	defaultJWTSecret      = "dev-secret-key-change-in-production" // Must match auth-service default
-	defaultLogLevel       = "info"
-	defaultRateLimitRPS   = 100
-	defaultRateLimitBurst = 200
-	defaultAuthEndpoint   = "http://localhost:8081"
-	defaultCatalogEndpoint   = "http://localhost:8082"
-	defaultInventoryEndpoint = "http://localhost:8083"
-	defaultOrdersEndpoint    = "http://localhost:8084"
-	defaultPaymentsEndpoint  = "http://localhost:8085"
+	defaultPort                  = "8080"
+	defaultJWTSecret             = "dev-secret-key-change-in-production" // Must match auth-service default
+	defaultLogLevel              = "info"
+	defaultRateLimitRPS          = 100
+	defaultRateLimitBurst        = 200
+	defaultAuthEndpoint          = "http://localhost:8081"
+	defaultCatalogEndpoint       = "http://localhost:8082"
+	defaultInventoryEndpoint     = "http://localhost:8083"
+	defaultOrdersEndpoint        = "http://localhost:8084"
+	defaultPaymentsEndpoint      = "http://localhost:8085"
 	defaultNotificationsEndpoint = "http://localhost:8086"
 	defaultReportingEndpoint     = "http://localhost:8087"
 )
@@ -111,4 +111,3 @@ func parseInt(s string) (int, error) {
 	_, err := fmt.Sscanf(s, "%d", &result)
 	return result, err
 }
-

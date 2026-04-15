@@ -21,11 +21,6 @@ import (
 	"shop-platform/internal/gateway"
 )
 
-const (
-	defaultPort     = "8080"
-	defaultLogLevel = "info"
-)
-
 func main() {
 	cfg := gateway.LoadConfig()
 
@@ -33,7 +28,7 @@ func main() {
 	if err != nil {
 		panic(fmt.Sprintf("failed to initialize logger: %v", err))
 	}
-	defer log.Sync()
+	defer common.SyncZapLogger(log)
 
 	log.Info("starting api-gateway", zap.String("port", cfg.Port))
 
@@ -123,15 +118,17 @@ func main() {
 	r.Handle("/metrics", promhttp.Handler())
 
 	// Health check (public)
-	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok"}`))
+	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ok"}`)); err != nil {
+			log.Warn("failed to write health response", zap.Error(err))
+		}
 	})
 
 	// Readiness probe (gateway doesn't have external dependencies, just checks if it's running)
-	r.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ready"}`))
+	r.Get("/ready", func(w http.ResponseWriter, _ *http.Request) {
+		if err := common.WriteJSONBytes(w, http.StatusOK, []byte(`{"status":"ready"}`)); err != nil {
+			log.Warn("failed to write readiness response", zap.Error(err))
+		}
 	})
 
 	// Public routes (no JWT required)
@@ -142,7 +139,7 @@ func main() {
 	// Protected routes (require JWT)
 	r.Group(func(r chi.Router) {
 		r.Use(jwtValidator.Middleware())
-		
+
 		r.Route("/catalog", func(r chi.Router) {
 			r.Mount("/", catalogProxy.RoutePrefix("/catalog"))
 		})
@@ -232,4 +229,3 @@ func main() {
 
 	log.Info("api-gateway stopped")
 }
-

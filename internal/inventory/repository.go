@@ -11,10 +11,10 @@ import (
 )
 
 var (
-	ErrStockNotFound        = errors.New("stock not found")
-	ErrReservationNotFound  = errors.New("reservation not found")
-	ErrInsufficientStock    = errors.New("insufficient stock")
-	ErrInvalidQuantity      = errors.New("invalid quantity")
+	ErrStockNotFound       = errors.New("stock not found")
+	ErrReservationNotFound = errors.New("reservation not found")
+	ErrInsufficientStock   = errors.New("insufficient stock")
+	ErrInvalidQuantity     = errors.New("invalid quantity")
 )
 
 type Repository struct {
@@ -51,7 +51,7 @@ func (r *Repository) GetStock(ctx context.Context, productID uuid.UUID) (*Stock,
 // AdjustStock adjusts stock quantity atomically
 func (r *Repository) AdjustStock(ctx context.Context, productID uuid.UUID, delta int) (*Stock, error) {
 	var stock Stock
-	
+
 	// Use INSERT ... ON CONFLICT to handle both insert and update
 	query := `
 		INSERT INTO stocks (product_id, qty, updated_at)
@@ -383,4 +383,3 @@ func (r *Repository) ReleaseReservationsByOrderID(ctx context.Context, orderID u
 
 	return nil
 }
-

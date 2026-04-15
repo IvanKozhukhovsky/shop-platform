@@ -117,9 +117,9 @@ type Consumer struct {
 // NewConsumer creates a new Kafka consumer
 func NewConsumer(brokers []string, groupID string, logger *zap.Logger) (*Consumer, error) {
 	config := sarama.NewConfig()
-	config.Version = sarama.V2_8_0_0 // Use version compatible with Kafka 7.6.0 (broker auto-detects actual version)
-	config.Consumer.Group.Rebalance.Strategy = sarama.BalanceStrategyRange // Range strategy for better distribution
-	config.Consumer.Offsets.Initial = sarama.OffsetNewest                    // Start from newest for new consumers
+	config.Version = sarama.V2_8_0_0                                                                             // Use version compatible with Kafka 7.6.0 (broker auto-detects actual version)
+	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRange()} // Range strategy for better distribution
+	config.Consumer.Offsets.Initial = sarama.OffsetNewest                                                        // Start from newest for new consumers
 	config.Consumer.Return.Errors = true
 	config.Consumer.Offsets.AutoCommit.Enable = true
 	config.Consumer.Offsets.AutoCommit.Interval = 1 * time.Second

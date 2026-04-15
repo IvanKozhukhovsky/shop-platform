@@ -98,4 +98,3 @@ func (v *JWTValidator) respondUnauthorized(w http.ResponseWriter, message string
 		)
 	}
 }
-

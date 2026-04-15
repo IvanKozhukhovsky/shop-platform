@@ -23,15 +23,15 @@ func NewProxy(targetURL string, logger *zap.Logger) (*Proxy, error) {
 	}
 
 	proxy := httputil.NewSingleHostReverseProxy(target)
-	
+
 	// Modify request
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
-		
+
 		// Preserve original host header if needed
 		req.Host = target.Host
-		
+
 		// Preserve X-Request-ID and trace_id
 		requestID := req.Header.Get("X-Request-ID")
 		if requestID == "" {
@@ -93,4 +93,3 @@ func (p *Proxy) RoutePrefix(prefix string) http.HandlerFunc {
 		p.ServeHTTP(w, r)
 	}
 }
-

@@ -194,11 +194,6 @@ func (s *Service) handleOrderCancelled(ctx context.Context, event *kafka.Event) 
 	// If order was confirmed, we need to know the total amount - we'll assume it's in the data or fetch it
 	// For now, we'll just update status counts without amount adjustment
 
-	occurredAt := data.CancelledAt
-	if occurredAt.IsZero() {
-		occurredAt = time.Now()
-	}
-
 	// Decrement pending count (assuming cancellation happens before confirmation)
 	// Note: This is simplified - in production you'd need to track order state
 	if err := s.repo.UpdateOrderStatus(ctx, "pending", 0, false); err != nil {

@@ -3,6 +3,7 @@ version: '3'
 vars:
   DOCKER_COMPOSE: docker compose -f deploy/compose/docker-compose.infra.yml
   GO_VERSION: "1.24"
+  MIGRATE_CMD: go run -tags "postgres,file" github.com/golang-migrate/migrate/v4/cmd/migrate@latest
 
 tasks:
   default:
@@ -15,7 +16,7 @@ tasks:
     desc: Создать схемы (если отсутствуют)
     cmds:
       - |
-        PGPASSWORD=postgres psql -h localhost -p 5433 -U postgres -d shop -v ON_ERROR_STOP=1 -c \
+        {{.DOCKER_COMPOSE}} exec -T postgres psql -U postgres -d shop -v ON_ERROR_STOP=1 -c \
         "CREATE SCHEMA IF NOT EXISTS auth;
          CREATE SCHEMA IF NOT EXISTS catalog;
          CREATE SCHEMA IF NOT EXISTS inventory;
@@ -237,72 +238,72 @@ tasks:
   migrate:up:auth:
     desc: Применить миграции auth схемы
     cmds:
-      - migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth&x-migrations-table=auth_schema_migrations" up
+      - '{{.MIGRATE_CMD}} -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth&x-migrations-table=auth_schema_migrations" up'
 
   migrate:down:auth:
     desc: Откатить миграции auth схемы
     cmds:
-      - migrate -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth&x-migrations-table=auth_schema_migrations" down
+      - '{{.MIGRATE_CMD}} -path infra/sql/auth -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth&x-migrations-table=auth_schema_migrations" down'
 
   migrate:up:catalog:
     desc: Применить миграции catalog схемы
     cmds:
-      - migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog&x-migrations-table=catalog_schema_migrations" up
+      - '{{.MIGRATE_CMD}} -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog&x-migrations-table=catalog_schema_migrations" up'
 
   migrate:down:catalog:
     desc: Откатить миграции catalog схемы
     cmds:
-      - migrate -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog&x-migrations-table=catalog_schema_migrations" down
+      - '{{.MIGRATE_CMD}} -path infra/sql/catalog -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog&x-migrations-table=catalog_schema_migrations" down'
 
   migrate:up:inventory:
     desc: Применить миграции inventory схемы
     cmds:
-      - migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory&x-migrations-table=inventory_schema_migrations" up
+      - '{{.MIGRATE_CMD}} -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory&x-migrations-table=inventory_schema_migrations" up'
 
   migrate:down:inventory:
     desc: Откатить миграции inventory схемы
     cmds:
-      - migrate -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory&x-migrations-table=inventory_schema_migrations" down
+      - '{{.MIGRATE_CMD}} -path infra/sql/inventory -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory&x-migrations-table=inventory_schema_migrations" down'
 
   migrate:up:orders:
     desc: Применить миграции orders схемы
     cmds:
-      - migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders&x-migrations-table=orders_schema_migrations" up
+      - '{{.MIGRATE_CMD}} -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders&x-migrations-table=orders_schema_migrations" up'
 
   migrate:down:orders:
     desc: Откатить миграции orders схемы
     cmds:
-      - migrate -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders&x-migrations-table=orders_schema_migrations" down
+      - '{{.MIGRATE_CMD}} -path infra/sql/orders -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders&x-migrations-table=orders_schema_migrations" down'
 
   migrate:up:payments:
     desc: Применить миграции payments схемы
     cmds:
-      - migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments&x-migrations-table=payments_schema_migrations" up
+      - '{{.MIGRATE_CMD}} -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments&x-migrations-table=payments_schema_migrations" up'
 
   migrate:down:payments:
     desc: Откатить миграции payments схемы
     cmds:
-      - migrate -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments&x-migrations-table=payments_schema_migrations" down
+      - '{{.MIGRATE_CMD}} -path infra/sql/payments -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=payments&x-migrations-table=payments_schema_migrations" down'
 
   migrate:up:notifications:
     desc: Применить миграции notifications схемы
     cmds:
-      - migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications&x-migrations-table=notifications_schema_migrations" up
+      - '{{.MIGRATE_CMD}} -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications&x-migrations-table=notifications_schema_migrations" up'
 
   migrate:down:notifications:
     desc: Откатить миграции notifications схемы
     cmds:
-      - migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications&x-migrations-table=notifications_schema_migrations" down
+      - '{{.MIGRATE_CMD}} -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications&x-migrations-table=notifications_schema_migrations" down'
 
   migrate:up:reporting:
     desc: Применить миграции reporting схемы
     cmds:
-      - migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting&x-migrations-table=reporting_schema_migrations" up
+      - '{{.MIGRATE_CMD}} -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting&x-migrations-table=reporting_schema_migrations" up'
 
   migrate:down:reporting:
     desc: Откатить миграции reporting схемы
     cmds:
-      - migrate -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting&x-migrations-table=reporting_schema_migrations" down
+      - '{{.MIGRATE_CMD}} -path infra/sql/reporting -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=reporting&x-migrations-table=reporting_schema_migrations" down'
 
   # ========== Тестирование ==========
   test:
@@ -325,12 +326,12 @@ tasks:
   lint:
     desc: Запустить golangci-lint
     cmds:
-      - golangci-lint run ./...
+      - make lint
 
   lint:fix:
     desc: Исправить проблемы линтера автоматически
     cmds:
-      - golangci-lint run --fix ./...
+      - go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.0 run --fix ./...
 
   # ========== Сборка ==========
   build:
