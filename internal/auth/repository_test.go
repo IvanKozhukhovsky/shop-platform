@@ -161,7 +161,7 @@ func TestRepository_CreateRefreshToken(t *testing.T) {
 
 	// Create refresh token
 	expAt := time.Now().Add(7 * 24 * time.Hour)
-	token, err := repo.CreateRefreshToken(ctx, user.ID, expAt)
+	token, err := repo.CreateRefreshToken(ctx, user.ID, "integration-test-token-hash", expAt)
 	if err != nil {
 		t.Fatalf("Failed to create refresh token: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestRepository_RevokeRefreshToken(t *testing.T) {
 	}
 
 	expAt := time.Now().Add(7 * 24 * time.Hour)
-	token, err := repo.CreateRefreshToken(ctx, user.ID, expAt)
+	token, err := repo.CreateRefreshToken(ctx, user.ID, "integration-test-token-hash-2", expAt)
 	if err != nil {
 		t.Fatalf("Failed to create refresh token: %v", err)
 	}

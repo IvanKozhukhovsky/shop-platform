@@ -67,7 +67,7 @@ func TestService_Login(t *testing.T) {
 	// Create a user first
 	password := "password123"
 	hash, _ := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	user, err := repo.CreateUser(ctx, "test@example.com", string(hash), "customer")
+	_, err := repo.CreateUser(ctx, "test@example.com", string(hash), "customer")
 	if err != nil {
 		t.Fatalf("Failed to create user: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestService_Refresh(t *testing.T) {
 	// Create a user and login
 	password := "password123"
 	hash, _ := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	user, err := repo.CreateUser(ctx, "test@example.com", string(hash), "customer")
+	_, err := repo.CreateUser(ctx, "test@example.com", string(hash), "customer")
 	if err != nil {
 		t.Fatalf("Failed to create user: %v", err)
 	}
