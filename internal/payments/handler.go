@@ -26,6 +26,7 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Post("/api/v1/payments/authorize", h.Authorize)
 	r.Post("/api/v1/payments/capture", h.Capture)
 	r.Post("/api/v1/payments/refund", h.Refund)
+	r.Post("/api/v1/payments/void", h.Void)
 }
 
 // Authorize handles payment authorization request
@@ -173,6 +174,51 @@ func (h *Handler) Refund(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if len(errMsg) > 0 && len(errMsg) > 50 && errMsg[:50] == "payment must be captured to refund" {
+			h.respondError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+
+		h.respondError(w, http.StatusInternalServerError, "Internal server error")
+		return
+	}
+
+	h.respondJSON(w, http.StatusOK, resp)
+}
+
+// Void handles POST /api/v1/payments/void — release authorized hold (compensation).
+func (h *Handler) Void(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	defer func() {
+		h.service.metrics.RecordLatency(time.Since(start))
+	}()
+
+	var req VoidRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	if req.PaymentID == uuid.Nil {
+		h.respondError(w, http.StatusBadRequest, "payment_id is required")
+		return
+	}
+
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+
+	resp, err := h.service.Void(r.Context(), &req, idempotencyKey)
+	if err != nil {
+		h.logger.Error("void failed",
+			zap.Error(err),
+			zap.String("payment_id", req.PaymentID.String()),
+		)
+
+		if err == ErrPaymentNotFound {
+			h.respondError(w, http.StatusNotFound, "Payment not found")
+			return
+		}
+
+		errMsg := err.Error()
+		if len(errMsg) > 0 && len(errMsg) > 50 && errMsg[:50] == "payment must be authorized to void" {
 			h.respondError(w, http.StatusBadRequest, errMsg)
 			return
 		}

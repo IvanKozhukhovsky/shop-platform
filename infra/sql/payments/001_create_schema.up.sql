@@ -39,11 +39,11 @@ CREATE INDEX IF NOT EXISTS idx_outbox_unprocessed  ON payments.outbox(processed_
 
 -- Идемпотентность (как ожидает код)
 CREATE TABLE IF NOT EXISTS payments.idempotency_keys (
-    key           TEXT PRIMARY KEY,
-    response_code INTEGER    NOT NULL,
-    response_body JSONB      NOT NULL,
-    expires_at    TIMESTAMPTZ,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    key             TEXT PRIMARY KEY,
+    response_status INTEGER    NOT NULL,
+    response_body   JSONB      NOT NULL,
+    expires_at      TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON payments.idempotency_keys(expires_at);

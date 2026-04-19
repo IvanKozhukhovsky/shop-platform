@@ -15,6 +15,7 @@ const (
 	PaymentStatusCaptured   PaymentStatus = "captured"
 	PaymentStatusFailed     PaymentStatus = "failed"
 	PaymentStatusRefunded   PaymentStatus = "refunded"
+	PaymentStatusVoided     PaymentStatus = "voided"
 )
 
 // Payment represents a payment record
@@ -64,6 +65,19 @@ type RefundRequest struct {
 
 // RefundResponse represents response for payment refund
 type RefundResponse struct {
+	PaymentID   uuid.UUID     `json:"payment_id"`
+	OrderID     uuid.UUID     `json:"order_id"`
+	AmountCents int           `json:"amount_cents"`
+	Status      PaymentStatus `json:"status"`
+}
+
+// VoidRequest releases an authorized-but-not-captured hold (compensation step).
+type VoidRequest struct {
+	PaymentID uuid.UUID `json:"payment_id"`
+}
+
+// VoidResponse represents response for void
+type VoidResponse struct {
 	PaymentID   uuid.UUID     `json:"payment_id"`
 	OrderID     uuid.UUID     `json:"order_id"`
 	AmountCents int           `json:"amount_cents"`

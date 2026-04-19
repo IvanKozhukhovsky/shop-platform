@@ -111,9 +111,9 @@ func (s *Service) Login(ctx context.Context, req *LoginRequest) (*LoginResponse,
 	hash := sha256.Sum256([]byte(refreshTokenStr))
 	tokenHash := hex.EncodeToString(hash[:])
 
-	// Store refresh token in database
+	// Store refresh token in database (row id = JWT jti so Refresh can look it up)
 	expAt := time.Now().Add(s.config.RefreshExpiration)
-	_, err = s.repo.CreateRefreshToken(ctx, user.ID, tokenHash, expAt)
+	_, err = s.repo.CreateRefreshToken(ctx, tokenID, user.ID, tokenHash, expAt)
 	if err != nil {
 		return nil, err
 	}
@@ -175,9 +175,9 @@ func (s *Service) Refresh(ctx context.Context, req *RefreshRequest) (*RefreshRes
 	hash := sha256.Sum256([]byte(refreshTokenStr))
 	tokenHash := hex.EncodeToString(hash[:])
 
-	// Store new refresh token
+	// Store new refresh token (row id = JWT jti)
 	expAt := time.Now().Add(s.config.RefreshExpiration)
-	_, err = s.repo.CreateRefreshToken(ctx, user.ID, tokenHash, expAt)
+	_, err = s.repo.CreateRefreshToken(ctx, newTokenID, user.ID, tokenHash, expAt)
 	if err != nil {
 		return nil, err
 	}

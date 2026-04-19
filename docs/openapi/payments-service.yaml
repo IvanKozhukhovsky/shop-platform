@@ -161,6 +161,52 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/v1/payments/void:
+    post:
+      summary: Void an authorized payment
+      description: Releases an authorized-but-not-captured hold (saga compensation)
+      operationId: voidPayment
+      tags:
+        - payments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoidRequest'
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Idempotency key for request deduplication
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payment voided successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoidResponse'
+        '400':
+          description: Invalid request or payment not in authorized status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Payment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
 components:
   schemas:
     AuthorizeRequest:
@@ -197,7 +243,7 @@ components:
           type: string
         status:
           type: string
-          enum: [pending, authorized, captured, failed, refunded]
+          enum: [pending, authorized, captured, failed, refunded, voided]
 
     CaptureRequest:
       type: object
@@ -222,7 +268,7 @@ components:
           type: integer
         status:
           type: string
-          enum: [pending, authorized, captured, failed, refunded]
+          enum: [pending, authorized, captured, failed, refunded, voided]
 
     RefundRequest:
       type: object
@@ -247,7 +293,32 @@ components:
           type: integer
         status:
           type: string
-          enum: [pending, authorized, captured, failed, refunded]
+          enum: [pending, authorized, captured, failed, refunded, voided]
+
+    VoidRequest:
+      type: object
+      required:
+        - payment_id
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+          description: Payment ID to void (must be in authorized status)
+
+    VoidResponse:
+      type: object
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        amount_cents:
+          type: integer
+        status:
+          type: string
+          enum: [voided]
 
     ErrorResponse:
       type: object

@@ -33,7 +33,7 @@ var (
 	)
 )
 
-// PrometheusMiddleware records HTTP metrics
+// PrometheusMiddleware records HTTP metrics. The Prometheus scrape job label identifies the service.
 func PrometheusMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -44,7 +44,6 @@ func PrometheusMiddleware(next http.Handler) http.Handler {
 
 		duration := time.Since(start).Seconds()
 
-		// Use numeric status code for better compatibility with Grafana dashboards
 		statusCode := fmt.Sprintf("%d", ww.Status())
 		httpRequestsTotal.WithLabelValues(r.Method, route, statusCode).Inc()
 		httpRequestDuration.WithLabelValues(r.Method, route).Observe(duration)

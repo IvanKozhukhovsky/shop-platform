@@ -70,14 +70,14 @@ func (r *Repository) GetUserByID(ctx context.Context, id uuid.UUID) (*User, erro
 	return &user, nil
 }
 
-// CreateRefreshToken creates a new refresh token
-func (r *Repository) CreateRefreshToken(ctx context.Context, userID uuid.UUID, tokenHash string, expAt time.Time) (*RefreshToken, error) {
+// CreateRefreshToken creates a new refresh token. id must match the JWT jti claim used on the wire.
+func (r *Repository) CreateRefreshToken(ctx context.Context, id, userID uuid.UUID, tokenHash string, expAt time.Time) (*RefreshToken, error) {
 	var token RefreshToken
 	err := r.db.QueryRow(ctx,
-		`INSERT INTO auth.refresh_tokens (user_id, token_hash, exp_at) 
-		 VALUES ($1, $2, $3) 
+		`INSERT INTO auth.refresh_tokens (id, user_id, token_hash, exp_at)
+		 VALUES ($1, $2, $3, $4)
 		 RETURNING id, user_id, exp_at, revoked, created_at`,
-		userID, tokenHash, expAt,
+		id, userID, tokenHash, expAt,
 	).Scan(&token.ID, &token.UserID, &token.ExpAt, &token.Revoked, &token.CreatedAt)
 	if err != nil {
 		return nil, err

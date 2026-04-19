@@ -21,6 +21,7 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common"
+	"shop-platform/internal/common/dbpool"
 	"shop-platform/internal/common/idempotency"
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/logger"
@@ -68,7 +69,14 @@ func main() {
 	}
 
 	// Connect to database
-	pool, err := pgxpool.New(context.Background(), cfg.DBURL)
+	poolCfg, err := pgxpool.ParseConfig(cfg.DBURL)
+	if err != nil {
+		log.Fatal("failed to parse database URL", zap.Error(err))
+	}
+	if err := dbpool.ApplyEnvToConfig(poolCfg); err != nil {
+		log.Fatal("invalid DB pool env", zap.Error(err))
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
 	if err != nil {
 		log.Fatal("failed to connect to database", zap.Error(err))
 	}
@@ -170,9 +178,9 @@ func main() {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
-	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(common.OTELHTTPMiddleware(serviceName))
+	r.Use(common.HTTPZapAccessLog(log))
 	r.Use(common.PrometheusMiddleware)
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"*"},

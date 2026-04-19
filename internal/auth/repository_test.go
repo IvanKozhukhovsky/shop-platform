@@ -13,9 +13,12 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"shop-platform/internal/testutil"
 )
 
 func setupTestDB(t *testing.T) (*pgxpool.Pool, func()) {
+	testutil.SkipWithoutDocker(t)
 	ctx := context.Background()
 
 	pgContainer, err := postgres.RunContainer(ctx,
@@ -61,6 +64,7 @@ func setupTestDB(t *testing.T) (*pgxpool.Pool, func()) {
 		CREATE TABLE IF NOT EXISTS auth.refresh_tokens (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+			token_hash TEXT NOT NULL,
 			exp_at TIMESTAMPTZ NOT NULL,
 			revoked BOOLEAN NOT NULL DEFAULT FALSE,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -158,13 +162,18 @@ func TestRepository_CreateRefreshToken(t *testing.T) {
 
 	// Create refresh token
 	expAt := time.Now().Add(7 * 24 * time.Hour)
-	token, err := repo.CreateRefreshToken(ctx, user.ID, expAt)
+	tokenID := uuid.New()
+	token, err := repo.CreateRefreshToken(ctx, tokenID, user.ID, "integration-test-token-hash", expAt)
 	if err != nil {
 		t.Fatalf("Failed to create refresh token: %v", err)
 	}
 
 	if token.UserID != user.ID {
 		t.Errorf("Expected user ID %s, got %s", user.ID, token.UserID)
+	}
+
+	if token.ID != tokenID {
+		t.Errorf("Expected token ID %s, got %s", tokenID, token.ID)
 	}
 
 	if token.Revoked {
@@ -190,7 +199,8 @@ func TestRepository_RevokeRefreshToken(t *testing.T) {
 	}
 
 	expAt := time.Now().Add(7 * 24 * time.Hour)
-	token, err := repo.CreateRefreshToken(ctx, user.ID, expAt)
+	tokenID := uuid.New()
+	token, err := repo.CreateRefreshToken(ctx, tokenID, user.ID, "integration-test-token-hash-2", expAt)
 	if err != nil {
 		t.Fatalf("Failed to create refresh token: %v", err)
 	}

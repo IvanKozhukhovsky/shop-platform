@@ -100,9 +100,11 @@ func main() {
 	// Middleware
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
-	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(common.OTELHTTPMiddleware(serviceName))
+	if os.Getenv("GATEWAY_DISABLE_REQUEST_LOGGER") != "true" {
+		r.Use(common.HTTPZapAccessLog(log))
+	}
 	r.Use(common.PrometheusMiddleware)
 	r.Use(rateLimiter.Middleware())
 	r.Use(cors.Handler(cors.Options{

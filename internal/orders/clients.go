@@ -100,6 +100,16 @@ func (c *HTTPPaymentClient) RefundPayment(ctx context.Context, paymentID uuid.UU
 	return err
 }
 
+// VoidPayment calls payments void endpoint (idempotent).
+func (c *HTTPPaymentClient) VoidPayment(ctx context.Context, paymentID uuid.UUID) error {
+	reqBody := map[string]interface{}{
+		"payment_id": paymentID.String(),
+	}
+	idempotencyKey := "payments.void:" + paymentID.String()
+	_, err := c.doRequest(ctx, "POST", "/api/v1/payments/void", reqBody, idempotencyKey)
+	return err
+}
+
 func (c *HTTPPaymentClient) doRequest(ctx context.Context, method, path string, body interface{}, idempotencyKey string) ([]byte, error) {
 	requestURL := c.baseURL.ResolveReference(&url.URL{Path: path})
 

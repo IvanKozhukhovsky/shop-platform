@@ -17,6 +17,7 @@ import (
 
 	"shop-platform/internal/auth"
 	"shop-platform/internal/common"
+	"shop-platform/internal/common/dbpool"
 	otelx "shop-platform/internal/common/otel"
 )
 
@@ -49,7 +50,16 @@ func main() {
 	}
 
 	// Connect to database
-	db, err := pgxpool.New(context.Background(), cfg.DatabaseURL)
+	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
+	if err != nil {
+		logger.Error("Failed to parse database URL", "error", err)
+		os.Exit(1)
+	}
+	if err := dbpool.ApplyEnvToConfig(poolCfg); err != nil {
+		logger.Error("Invalid DB pool env", "error", err)
+		os.Exit(1)
+	}
+	db, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
 	if err != nil {
 		logger.Error("Failed to connect to database", "error", err)
 		os.Exit(1)
@@ -93,6 +103,7 @@ func main() {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(common.OTELHTTPMiddleware(serviceName))
+	r.Use(common.HTTPSlogAccessLog(logger))
 	r.Use(common.PrometheusMiddleware)
 	r.Use(middleware.Timeout(60 * time.Second))
 

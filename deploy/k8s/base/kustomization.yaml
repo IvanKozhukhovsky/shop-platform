@@ -18,6 +18,12 @@ resources:
   - reporting-service/service.yaml
   - api-gateway/deployment.yaml
   - api-gateway/service.yaml
+  - api-gateway/hpa.yaml
+  - api-gateway/pdb.yaml
+  - orders-service/hpa.yaml
+  - orders-service/pdb.yaml
+  - catalog-service/hpa.yaml
+  - catalog-service/pdb.yaml
   - configmap.yaml
 
 commonLabels:
