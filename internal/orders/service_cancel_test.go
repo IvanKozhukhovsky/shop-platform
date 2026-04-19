@@ -4,6 +4,7 @@ package orders
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,6 +102,11 @@ func setupOrdersPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("parse config: %v", err)
 	}
 	cfg.MaxConns = 4
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	// Repository SQL uses unqualified names (orders, order_items, outbox) as in migrations with search_path=orders.
+	cfg.ConnConfig.RuntimeParams["search_path"] = "orders,public"
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
@@ -109,6 +115,19 @@ func setupOrdersPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("schema: %v", err)
 	}
 	return pool
+}
+
+var (
+	integrationOrdersMetricsOnce sync.Once
+	integrationOrdersMetrics     *Metrics
+)
+
+func testOrdersMetrics(t *testing.T) *Metrics {
+	t.Helper()
+	integrationOrdersMetricsOnce.Do(func() {
+		integrationOrdersMetrics = NewMetrics()
+	})
+	return integrationOrdersMetrics
 }
 
 func TestCancelOrder_VoidsAuthorizedPaymentWhenPending(t *testing.T) {
@@ -127,7 +146,7 @@ func TestCancelOrder_VoidsAuthorizedPaymentWhenPending(t *testing.T) {
 
 	log := zaptest.NewLogger(t)
 	repo := NewRepository(pool, log)
-	metrics := NewMetrics()
+	metrics := testOrdersMetrics(t)
 	m := &mockPaymentClient{}
 	svc := NewService(repo, log, metrics, m, nil)
 
@@ -167,7 +186,7 @@ func TestCancelOrder_RefundsWhenConfirmed(t *testing.T) {
 
 	log := zaptest.NewLogger(t)
 	repo := NewRepository(pool, log)
-	metrics := NewMetrics()
+	metrics := testOrdersMetrics(t)
 	m := &mockPaymentClient{}
 	svc := NewService(repo, log, metrics, m, nil)
 

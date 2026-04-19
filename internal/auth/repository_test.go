@@ -64,6 +64,7 @@ func setupTestDB(t *testing.T) (*pgxpool.Pool, func()) {
 		CREATE TABLE IF NOT EXISTS auth.refresh_tokens (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+			token_hash TEXT NOT NULL,
 			exp_at TIMESTAMPTZ NOT NULL,
 			revoked BOOLEAN NOT NULL DEFAULT FALSE,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
