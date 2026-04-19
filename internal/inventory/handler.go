@@ -53,28 +53,27 @@ func (h *Handler) AdjustStock(w http.ResponseWriter, r *http.Request) {
 	var err error
 
 	if idempotencyKey != "" {
-		// Execute with idempotency
-		result, idempErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
+		// Execute with idempotency (Execute's error is the handler fn error, e.g. insufficient stock)
+		result, execErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
 			serviceResp, serviceErr := h.service.AdjustStock(r.Context(), &req, idempotencyKey, traceID)
 			if serviceErr != nil {
 				return nil, serviceErr
 			}
-			resp = serviceResp
 			return json.Marshal(serviceResp)
 		})
 
-		if idempErr != nil {
-			if idempErr.Error() == "request is still being processed" {
+		if execErr != nil {
+			if execErr.Error() == "request is still being processed" {
 				h.respondError(w, http.StatusConflict, "Request is still being processed")
 				return
 			}
-			h.logger.Error("idempotency error", zap.Error(idempErr))
+			// Business / service errors from the wrapped handler
+			if execErr == ErrInsufficientStock || execErr == ErrInvalidQuantity || execErr == ErrStockNotFound {
+				h.handleServiceError(w, execErr)
+				return
+			}
+			h.logger.Error("idempotency error", zap.Error(execErr))
 			h.respondError(w, http.StatusInternalServerError, "Internal server error")
-			return
-		}
-
-		if err != nil {
-			h.handleServiceError(w, err)
 			return
 		}
 
@@ -117,28 +116,25 @@ func (h *Handler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 	var err error
 
 	if idempotencyKey != "" {
-		// Execute with idempotency
-		result, idempErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
+		result, execErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
 			serviceResp, serviceErr := h.service.CreateReservation(r.Context(), &req, idempotencyKey, traceID)
 			if serviceErr != nil {
 				return nil, serviceErr
 			}
-			resp = serviceResp
 			return json.Marshal(serviceResp)
 		})
 
-		if idempErr != nil {
-			if idempErr.Error() == "request is still being processed" {
+		if execErr != nil {
+			if execErr.Error() == "request is still being processed" {
 				h.respondError(w, http.StatusConflict, "Request is still being processed")
 				return
 			}
-			h.logger.Error("idempotency error", zap.Error(idempErr))
+			if execErr == ErrInsufficientStock || execErr == ErrInvalidQuantity {
+				h.handleServiceError(w, execErr)
+				return
+			}
+			h.logger.Error("idempotency error", zap.Error(execErr))
 			h.respondError(w, http.StatusInternalServerError, "Internal server error")
-			return
-		}
-
-		if err != nil {
-			h.handleServiceError(w, err)
 			return
 		}
 
