@@ -1,0 +1,57 @@
+groups:
+  - name: shop-platform-slo
+    interval: 30s
+    rules:
+      # Recording: HTTP error rate by job (5xx / all)
+      - record: job:http_error_rate:ratio5m
+        expr: |
+          sum by (job) (rate(http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum by (job) (rate(http_requests_total[5m])), 1e-9)
+
+      # Recording: p99 latency by job (seconds)
+      - record: job:http_request_duration:p99_5m
+        expr: |
+          histogram_quantile(0.99,
+            sum by (job, le) (rate(http_request_duration_seconds_bucket[5m])))
+
+  - name: shop-platform-alerts
+    rules:
+      - alert: HighHTTP5xxRate
+        expr: job:http_error_rate:ratio5m > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High HTTP 5xx rate for {{ $labels.job }}"
+          description: "More than 5% of requests return 5xx over 5m (current ratio {{ $value | humanizePercentage }})."
+
+      - alert: GatewayHighLatencyP99
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(http_request_duration_seconds_bucket{job="api-gateway"}[5m]))
+          ) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "api-gateway p99 latency above 2s"
+          description: "p99 request duration is {{ $value }}s over 10m."
+
+      - alert: KafkaConsumerGroupLagHigh
+        expr: kafka_consumergroup_lag > 10000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka consumer lag high ({{ $labels.consumergroup }} / {{ $labels.topic }})"
+          description: "Lag is {{ $value }} messages (threshold 10000)."
+
+      - alert: PrometheusTargetDown
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus target down ({{ $labels.job }})"
+          description: "Instance {{ $labels.instance }} is unreachable."

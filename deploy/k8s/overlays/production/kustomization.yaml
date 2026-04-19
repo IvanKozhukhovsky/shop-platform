@@ -3,6 +3,7 @@ kind: Kustomization
 
 resources:
   - ../../base
+  - api-gateway-ingress.yaml
 
 replicas:
   - name: auth-service

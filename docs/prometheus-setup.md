@@ -45,7 +45,15 @@ curl http://localhost:8080/metrics  # api-gateway
 - **notification-service**: `notification_total`, `notification_sent_total`, `notification_failed_total`
 - **reporting-service**: метрики отчетов
 
+### Alertmanager и правила алертов
+
+- Контейнер **Alertmanager** слушает `http://localhost:9093` (при `task infra:up`).
+- Правила записи и алерты: `deploy/compose/prometheus/rules/shop-platform-alerts.yml` (5xx rate, p99 gateway, Kafka consumer lag, `up`).
+- Конфиг Alertmanager: `deploy/compose/alertmanager/alertmanager.yml` — добавьте `slack_configs` / `email_configs` для уведомлений.
+
 ### Grafana дашборды
+
+Дашборды в Docker: `deploy/compose/grafana/dashboards/` (в т.ч. **Shop Platform — Observability & SLO**). Корневые копии: `shop-platform-grafana-dashboard.json`.
 
 Дашборды ожидают метрики с labels:
 - `job` - имя джобы (должно быть `shop-services`)

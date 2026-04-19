@@ -347,6 +347,70 @@ func (s *Service) Refund(ctx context.Context, req *RefundRequest, idempotencyKey
 	return nil, fmt.Errorf("payment refund failed")
 }
 
+// Void releases an authorized hold before capture (saga compensation).
+func (s *Service) Void(ctx context.Context, req *VoidRequest, idempotencyKey string) (*VoidResponse, error) {
+	ctx, span := tracer.Start(ctx, "payments.Void",
+		trace.WithAttributes(attribute.String("payment_id", req.PaymentID.String())),
+	)
+	defer span.End()
+
+	if idempotencyKey != "" {
+		record, err := s.repo.GetIdempotencyKey(ctx, idempotencyKey)
+		if err != nil {
+			s.logger.Error("failed to get idempotency key", zap.Error(err))
+		} else if record != nil {
+			s.logger.Debug("idempotent request", zap.String("key", idempotencyKey))
+			var resp VoidResponse
+			if err := json.Unmarshal(record.ResponseBody, &resp); err != nil {
+				s.logger.Error("failed to unmarshal idempotency response", zap.Error(err))
+			} else {
+				return &resp, nil
+			}
+		}
+	}
+
+	payment, err := s.repo.GetPaymentByID(ctx, req.PaymentID)
+	if err != nil {
+		return nil, err
+	}
+
+	if payment.Status != PaymentStatusAuthorized {
+		return nil, fmt.Errorf("payment must be authorized to void, current status: %s", payment.Status)
+	}
+
+	if err := s.repo.UpdatePaymentStatus(ctx, payment.ID, PaymentStatusVoided); err != nil {
+		return nil, fmt.Errorf("failed to update payment status: %w", err)
+	}
+	payment.Status = PaymentStatusVoided
+
+	traceID := s.getTraceID(ctx)
+	eventData := map[string]interface{}{
+		"payment_id":   payment.ID.String(),
+		"order_id":     payment.OrderID.String(),
+		"amount_cents": payment.AmountCents,
+		"status":       string(payment.Status),
+		"trace_id":     traceID,
+	}
+	if err := s.repo.SaveOutboxEvent(ctx, payment.ID, "payment.voided", eventData); err != nil {
+		s.logger.Error("failed to save outbox event", zap.Error(err))
+	}
+
+	resp := &VoidResponse{
+		PaymentID:   payment.ID,
+		OrderID:     payment.OrderID,
+		AmountCents: payment.AmountCents,
+		Status:      payment.Status,
+	}
+	if idempotencyKey != "" {
+		if err := s.repo.SaveIdempotencyKey(ctx, idempotencyKey, 200, resp, s.idempotencyTTL); err != nil {
+			s.logger.Warn("failed to save idempotency key", zap.Error(err))
+		}
+	}
+
+	span.SetStatus(codes.Ok, "payment voided")
+	return resp, nil
+}
+
 // shouldSucceed returns true with the given probability
 func (s *Service) shouldSucceed(probability float64) bool {
 	// Generate random number between 0 and 100

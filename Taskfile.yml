@@ -371,6 +371,16 @@ tasks:
           -d '{"items":[{"product_id":"test","qty":1}]}' \
           http://localhost:8080/api/v1/orders
 
+  load:smoke:
+    desc: Смешанный smoke (health; при SHOP_JWT — каталог и заказы)
+    cmds:
+      - bash scripts/load-smoke.sh
+
+  load:gateway-baseline:
+    desc: CI baseline RPS на /health (локально; см. scripts/ci-gateway-health-baseline.sh)
+    cmds:
+      - bash scripts/ci-gateway-health-baseline.sh
+
   # ========== Очистка ==========
   clean:
     desc: Очистить собранные бинарники и временные файлы

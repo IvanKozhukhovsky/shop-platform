@@ -25,6 +25,7 @@ type PaymentClient interface {
 	AuthorizePayment(ctx context.Context, orderID uuid.UUID, amountCents int) (paymentID uuid.UUID, err error)
 	CapturePayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error
 	RefundPayment(ctx context.Context, paymentID uuid.UUID, amountCents int) error
+	VoidPayment(ctx context.Context, paymentID uuid.UUID) error
 }
 
 // CatalogClient interface for calling catalog service
@@ -130,15 +131,25 @@ func (s *Service) CancelOrder(ctx context.Context, orderID uuid.UUID) error {
 		return err
 	}
 
-	if order.Status == OrderStatusConfirmed && order.LatestPaymentID != uuid.Nil {
-		// Need to refund payment by payment_id
-		if err := s.paymentClient.RefundPayment(ctx, order.LatestPaymentID, order.TotalCents); err != nil {
-			s.logger.Error("failed to refund payment",
-				zap.String("order_id", orderID.String()),
-				zap.String("payment_id", order.LatestPaymentID.String()),
-				zap.Error(err),
-			)
-			// Continue with cancellation even if refund fails
+	if order.LatestPaymentID != uuid.Nil {
+		switch order.Status {
+		case OrderStatusConfirmed:
+			if err := s.paymentClient.RefundPayment(ctx, order.LatestPaymentID, order.TotalCents); err != nil {
+				s.logger.Error("failed to refund payment",
+					zap.String("order_id", orderID.String()),
+					zap.String("payment_id", order.LatestPaymentID.String()),
+					zap.Error(err),
+				)
+			}
+		case OrderStatusPending:
+			// Authorized hold but not yet captured — void instead of refund
+			if err := s.paymentClient.VoidPayment(ctx, order.LatestPaymentID); err != nil {
+				s.logger.Error("failed to void authorized payment",
+					zap.String("order_id", orderID.String()),
+					zap.String("payment_id", order.LatestPaymentID.String()),
+					zap.Error(err),
+				)
+			}
 		}
 	}
 

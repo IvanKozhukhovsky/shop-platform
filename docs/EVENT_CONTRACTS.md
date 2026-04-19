@@ -50,6 +50,7 @@
 | `payment.captured`   | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`             | orders, reporting | orders → `order.confirmed` |
 | `payment.failed`     | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`, `reason`   | orders, reporting | orders → `order.failed`    |
 | `payment.refunded`   | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`             | reporting         | отражение возврата         |
+| `payment.voided`     | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`, `trace_id` | reporting         | отмена авторизации (hold) |
 
 Рекомендуется key=`payment_id` (платежи — отдельный агрегат). В `data` должны быть и `payment_id`, и `order_id`.
 
@@ -65,3 +66,4 @@
 6. Payments → `payment.captured`
 7. Orders → `order.confirmed`
 8. При `order.failed` / `order.cancelled` → inventory освобождает резервы и публикует `inventory.released`
+9. Отмена заказа в статусе **pending** с сохранённым `payment_id`: orders вызывает payments **`/void`** (не refund) → `payment.voided`; при **confirmed** — **`/refund`** как раньше

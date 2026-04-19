@@ -62,12 +62,25 @@ kubectl get svc
 
 ## Масштабирование
 
+Для **api-gateway**, **orders-service** и **catalog-service** включены **HPA** (CPU ~70%) и **PodDisruptionBudget** (`minAvailable: 1`). Реплики из overlay (`replicas` в kustomization) задают желаемое число подов; HPA может изменить фактическое количество в пределах `minReplicas`/`maxReplicas`.
+
 ```bash
 # Увеличить количество реплик
 kubectl scale deployment auth-service --replicas=3
 
 # Или отредактировать kustomization.yaml в overlay
 ```
+
+## Ingress и TLS (production)
+
+В overlay `production` добавлен `api-gateway-ingress.yaml` (класс **nginx**, хост `shop.example.com`). Перед применением:
+
+1. Замените `host` и имя секрета `api-gateway-tls` на свои.
+2. Создайте TLS-секрет, например: `kubectl create secret tls api-gateway-tls --cert=tls.crt --key=tls.key`.
+
+## Метрики для HPA по HTTP (опционально)
+
+Для масштабирования по RPS/latency установите **Prometheus Adapter** или **KEDA** и замените блок `metrics` в HPA на `Pods`/`External` метрики.
 
 ## Обновление
 

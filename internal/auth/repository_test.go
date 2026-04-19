@@ -13,9 +13,12 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
+
+	"shop-platform/internal/testutil"
 )
 
 func setupTestDB(t *testing.T) (*pgxpool.Pool, func()) {
+	testutil.SkipWithoutDocker(t)
 	ctx := context.Background()
 
 	pgContainer, err := postgres.RunContainer(ctx,

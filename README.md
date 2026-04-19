@@ -29,7 +29,11 @@
 - **[Быстрый старт](docs/QUICK_START.md)** - Начало работы с платформой
 - **[Руководство по API](docs/API_USAGE_GUIDE.md)** - Полное руководство по использованию API
 - **[Kafka Consumer Lag](docs/kafka-consumer-lag-guide.md)** - Работа с Kafka и consumer lag
+- **[Kafka HA / топики](docs/KAFKA_HA.md)** - кластер, репликация, партиции
+- **[PostgreSQL: масштабирование и пулы](docs/DATA_TIER_POSTGRES.md)** - реплики, лимиты `DB_POOL_*`
+- **[Логи и trace_id](docs/LOG_AGGREGATION.md)** - корреляция с трейсами
 - **[OpenTelemetry Troubleshooting](docs/otel-troubleshooting.md)** - Решение проблем с трейсингом
+- **[GitOps и секреты](deploy/k8s/gitops/README.md)** - Argo CD, External Secrets
 
 ## Быстрый старт
 

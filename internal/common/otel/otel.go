@@ -2,6 +2,7 @@ package otelx
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -14,6 +15,10 @@ import (
 
 // SetupTracer initializes OpenTelemetry tracer and returns shutdown function
 func SetupTracer(ctx context.Context, service, endpoint string) (func(context.Context) error, error) {
+	if os.Getenv("OTEL_SDK_DISABLED") == "true" {
+		return func(context.Context) error { return nil }, nil
+	}
+
 	// Use context with timeout to avoid blocking forever
 	connectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
