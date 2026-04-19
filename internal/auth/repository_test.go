@@ -162,13 +162,18 @@ func TestRepository_CreateRefreshToken(t *testing.T) {
 
 	// Create refresh token
 	expAt := time.Now().Add(7 * 24 * time.Hour)
-	token, err := repo.CreateRefreshToken(ctx, user.ID, "integration-test-token-hash", expAt)
+	tokenID := uuid.New()
+	token, err := repo.CreateRefreshToken(ctx, tokenID, user.ID, "integration-test-token-hash", expAt)
 	if err != nil {
 		t.Fatalf("Failed to create refresh token: %v", err)
 	}
 
 	if token.UserID != user.ID {
 		t.Errorf("Expected user ID %s, got %s", user.ID, token.UserID)
+	}
+
+	if token.ID != tokenID {
+		t.Errorf("Expected token ID %s, got %s", tokenID, token.ID)
 	}
 
 	if token.Revoked {
@@ -194,7 +199,8 @@ func TestRepository_RevokeRefreshToken(t *testing.T) {
 	}
 
 	expAt := time.Now().Add(7 * 24 * time.Hour)
-	token, err := repo.CreateRefreshToken(ctx, user.ID, "integration-test-token-hash-2", expAt)
+	tokenID := uuid.New()
+	token, err := repo.CreateRefreshToken(ctx, tokenID, user.ID, "integration-test-token-hash-2", expAt)
 	if err != nil {
 		t.Fatalf("Failed to create refresh token: %v", err)
 	}
