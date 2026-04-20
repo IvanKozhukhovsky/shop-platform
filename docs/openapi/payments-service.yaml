@@ -5,9 +5,9 @@ info:
   description: Payments service for processing payment operations (authorize, capture, refund)
 
 servers:
-  - url: http://localhost:8084
-    description: Local development server
-  - url: http://api-gateway:8080
+  - url: http://localhost:8085
+    description: Payments service (direct)
+  - url: http://localhost:8080
     description: API Gateway
 
 paths:

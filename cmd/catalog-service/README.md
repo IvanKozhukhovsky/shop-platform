@@ -9,7 +9,7 @@
 ```bash
 # Установите переменные окружения (опционально)
 export PORT=8082
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=catalog"
+export DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=catalog"
 export KAFKA_BROKERS="localhost:9092"
 export KAFKA_TOPIC="catalog.events"
 export LOG_LEVEL="info"

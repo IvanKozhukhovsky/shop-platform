@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	defaultPort         = "8087"
+	defaultPort         = "8086"
 	defaultDBURL        = "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications"
 	defaultKafkaBrokers = "localhost:9092"
 	defaultKafkaGroupID = "notification-service"
