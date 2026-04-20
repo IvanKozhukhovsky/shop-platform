@@ -58,7 +58,7 @@ go mod download
 # Запуск всей инфраструктуры (Postgres, Kafka, Prometheus, Grafana, Jaeger)
 task infra:up
 
-# Создание схем БД (обязательно после первого запуска)
+# Создание схем БД (при первом запуске инфраструктуры)
 task infra:schemas:init
 
 # Применение миграций

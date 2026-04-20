@@ -56,7 +56,7 @@
 
 ---
 
-## 4. Корректный флоу саги после правок
+## 4. Флоу саги заказа
 
 1. Orders создаёт заказ → `order.created`
 2. Inventory получает `order.created` → резерв: успех → `inventory.reserved`, провал → `inventory.insufficient`
@@ -66,4 +66,4 @@
 6. Payments → `payment.captured`
 7. Orders → `order.confirmed`
 8. При `order.failed` / `order.cancelled` → inventory освобождает резервы и публикует `inventory.released`
-9. Отмена заказа в статусе **pending** с сохранённым `payment_id`: orders вызывает payments **`/void`** (не refund) → `payment.voided`; при **confirmed** — **`/refund`** как раньше
+9. Отмена заказа в статусе **pending** с сохранённым `payment_id`: orders вызывает payments **`/void`** (не refund) → `payment.voided`; при статусе **confirmed** — **`/refund`**

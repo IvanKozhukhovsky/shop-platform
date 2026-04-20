@@ -24,10 +24,10 @@
 
 ```bash
 # Порт HTTP сервера
-PORT=8087
+PORT=8086
 
-# URL подключения к БД
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=notifications
+# URL подключения к БД (5433 — порт Postgres на хосте при task infra:up)
+DATABASE_URL=postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications
 
 # Kafka brokers (через запятую)
 KAFKA_BROKERS=localhost:9092
@@ -45,7 +45,7 @@ LOG_LEVEL=info
 ### Миграции БД
 
 ```bash
-migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=notifications" up
+migrate -path infra/sql/notifications -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications" up
 ```
 
 ### Запуск сервиса
@@ -142,8 +142,8 @@ Content-Type: application/json
 ### Локальный запуск с одним webhook
 
 ```bash
-export PORT=8087
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=notifications"
+export PORT=8086
+export DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=notifications"
 export KAFKA_BROKERS=localhost:9092
 export WEBHOOK_URLS=http://localhost:9000/webhook
 export LOG_LEVEL=debug

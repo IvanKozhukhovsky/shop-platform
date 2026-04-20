@@ -5,9 +5,9 @@ info:
   version: 1.0.0
 servers:
   - url: http://localhost:8087
-    description: Local development server
-  - url: http://localhost:8080/api/reporting
-    description: API Gateway proxy
+    description: Reporting service (direct)
+  - url: http://localhost:8080
+    description: API Gateway
 
 paths:
   /api/v1/reports/sales:

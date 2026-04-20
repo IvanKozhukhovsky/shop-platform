@@ -109,7 +109,7 @@
 ```bash
 # Переменные окружения (опционально)
 export PORT=8083
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=inventory"
+export DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=inventory"
 export KAFKA_BROKERS="localhost:9092"
 export KAFKA_GROUP_ID="inventory-service"
 export LOG_LEVEL="info"

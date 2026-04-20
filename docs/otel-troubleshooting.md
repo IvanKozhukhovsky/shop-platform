@@ -79,21 +79,15 @@ curl http://localhost:8081/health
 curl http://localhost:8888/metrics | grep "otelcol_exporter_sent_spans"
 ```
 
-### 7. Проверка, что сервисы используют новый код
+### 7. Перезапуск приложений
 
 ```bash
-# Проверить, что сервисы перезапущены после изменений
-# Остановить все сервисы
 task all:stop
-
-# Перезапустить все сервисы
 task all:run
-
-# Проверить, что они запустились
 ps aux | grep -E "auth-service|catalog-service" | grep -v grep
 ```
 
-## Исправление дашборда
+## Настройка панелей Grafana
 
 В дашборде Grafana для панели "OTEL exporter: sent metric points" нужно использовать:
 
@@ -115,10 +109,10 @@ sum by (exporter) (rate(otelcol_exporter_sent_metric_points_total{job="otel-coll
 
 ## Типичные проблемы и решения
 
-### Проблема: Метрики не появляются после перезапуска
+### Проблема: метрики не появляются в Grafana
 
 **Решение:**
-1. Убедитесь, что сервисы перезапущены: `task all:stop && task all:run`
+1. Перезапустите сервисы: `task all:stop && task all:run`
 2. Проверьте, что OTEL Collector запущен: `docker ps | grep otel-collector`
 3. Сделайте несколько HTTP запросов к сервисам для генерации трейсов
 4. Подождите 10-15 секунд для обработки батчей

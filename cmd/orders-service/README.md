@@ -59,12 +59,12 @@
 Переменные окружения:
 
 - `PORT` - порт сервиса (по умолчанию: 8084)
-- `DATABASE_URL` - URL подключения к БД (по умолчанию: postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=orders)
+- `DATABASE_URL` - URL подключения к БД (по умолчанию: postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=orders)
 - `KAFKA_BROKERS` - список брокеров Kafka через запятую (по умолчанию: localhost:9092)
 - `KAFKA_GROUP_ID` - ID consumer group (по умолчанию: orders-service)
 - `KAFKA_TOPIC` - топик для публикации событий (по умолчанию: orders.events)
 - `PAYMENT_SERVICE_URL` - URL сервиса платежей (по умолчанию: http://localhost:8085)
-- `CATALOG_SERVICE_URL` - URL сервиса каталога (по умолчанию: http://localhost:8083)
+- `CATALOG_SERVICE_URL` - URL сервиса каталога (по умолчанию: http://localhost:8082)
 - `LOG_LEVEL` - уровень логирования (по умолчанию: info)
 - `OUTBOX_BATCH_SIZE` - размер батча для обработки outbox (по умолчанию: 10)
 - `OUTBOX_INTERVAL` - интервал обработки outbox (по умолчанию: 5s)

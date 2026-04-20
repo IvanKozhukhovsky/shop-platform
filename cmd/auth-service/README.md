@@ -41,7 +41,7 @@ task migrate:up:auth
 
 ```bash
 migrate -path infra/sql/auth \
-  -database "postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=auth" \
+  -database "postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth" \
   up
 ```
 
@@ -49,7 +49,7 @@ migrate -path infra/sql/auth \
 
 ```bash
 export PORT=8081
-export DATABASE_URL="postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=auth"
+export DATABASE_URL="postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth"
 export JWT_SECRET="your-secret-key-change-in-production"
 export JWT_REFRESH_SECRET="your-refresh-secret-key"
 export JWT_EXPIRATION_MINUTES=60
@@ -282,7 +282,7 @@ docs/openapi/
 | Переменная | Описание | По умолчанию |
 |-----------|----------|--------------|
 | `PORT` | Порт для HTTP сервера | `8081` |
-| `DATABASE_URL` | URL подключения к PostgreSQL | `postgres://postgres:postgres@localhost:5432/shop?sslmode=disable&search_path=auth` |
+| `DATABASE_URL` | URL подключения к PostgreSQL | `postgres://postgres:postgres@localhost:5433/shop?sslmode=disable&search_path=auth` |
 | `JWT_SECRET` | Секретный ключ для подписи access токенов | `dev-secret-key-change-in-production` |
 | `JWT_REFRESH_SECRET` | Секретный ключ для подписи refresh токенов | `dev-refresh-secret-key` |
 | `JWT_EXPIRATION_MINUTES` | Время жизни access токена (минуты) | `60` |

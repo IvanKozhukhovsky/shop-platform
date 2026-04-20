@@ -84,10 +84,10 @@ kubectl scale deployment auth-service --replicas=3
 
 ## Обновление
 
-После изменения кода и сборки нового образа:
+При выкатке нового образа:
 
 ```bash
-# Обновить образ (например, если используется latest)
+# Перезапуск деплоймента (например, при теге latest)
 kubectl rollout restart deployment/auth-service
 ```
 

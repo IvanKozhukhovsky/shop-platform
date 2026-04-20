@@ -7,8 +7,8 @@ info:
     Paths are composed from per-service OpenAPI files in this directory via `$ref` (no duplication).
     The gateway validates JWT on protected routes; obtain tokens via `/auth/login` or `/auth/register`.
 
-    **Alternate prefixes:** some backends are also mounted under legacy prefixes (e.g. `/catalog/*` vs `/api/v1/products/*`).
-    Prefer `/api/v1/...` paths for new integrations.
+    **Alternate prefixes:** some backends are available both under resource-oriented paths (`/api/v1/products/*`) and service-style prefixes (`/catalog/*`).
+    Prefer `/api/v1/...` for new integrations.
   version: 1.0.0
 
 servers:
