@@ -2,7 +2,9 @@ package payments
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -56,6 +58,10 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 	idempotencyKey := r.Header.Get("Idempotency-Key")
 
 	resp, err := h.service.Authorize(r.Context(), &req, idempotencyKey)
+	if errors.Is(err, ErrPaymentMethodRequired) {
+		h.respondError(w, http.StatusBadRequest, "payment_method is required when using Stripe")
+		return
+	}
 	if err != nil {
 		h.logger.Error("authorize failed",
 			zap.Error(err),
@@ -67,9 +73,7 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Check if it's a PSP failure (authorization failed)
-		errMsg := err.Error()
-		if errMsg == "payment authorization failed" {
+		if errors.Is(err, ErrPaymentAuthorizationFailed) {
 			h.respondError(w, http.StatusPaymentRequired, "Payment authorization failed")
 			return
 		}
@@ -114,14 +118,13 @@ func (h *Handler) Capture(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Check if it's a PSP failure (capture failed)
-		errMsg := err.Error()
-		if errMsg == "payment capture failed" {
+		if errors.Is(err, ErrPaymentCaptureFailed) {
 			h.respondError(w, http.StatusPaymentRequired, "Payment capture failed")
 			return
 		}
 
-		if len(errMsg) > 0 && len(errMsg) > 50 && errMsg[:50] == "payment must be authorized to capture" {
+		errMsg := err.Error()
+		if strings.HasPrefix(errMsg, "payment must be authorized to capture") {
 			h.respondError(w, http.StatusBadRequest, errMsg)
 			return
 		}
@@ -166,14 +169,13 @@ func (h *Handler) Refund(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Check if it's a PSP failure (refund failed)
-		errMsg := err.Error()
-		if errMsg == "payment refund failed" {
+		if errors.Is(err, ErrPaymentRefundFailed) {
 			h.respondError(w, http.StatusPaymentRequired, "Payment refund failed")
 			return
 		}
 
-		if len(errMsg) > 0 && len(errMsg) > 50 && errMsg[:50] == "payment must be captured to refund" {
+		errMsg := err.Error()
+		if strings.HasPrefix(errMsg, "payment must be captured to refund") {
 			h.respondError(w, http.StatusBadRequest, errMsg)
 			return
 		}
@@ -218,7 +220,7 @@ func (h *Handler) Void(w http.ResponseWriter, r *http.Request) {
 		}
 
 		errMsg := err.Error()
-		if len(errMsg) > 0 && len(errMsg) > 50 && errMsg[:50] == "payment must be authorized to void" {
+		if strings.HasPrefix(errMsg, "payment must be authorized to void") {
 			h.respondError(w, http.StatusBadRequest, errMsg)
 			return
 		}

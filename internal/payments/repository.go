@@ -31,15 +31,19 @@ func NewRepository(db *pgxpool.Pool, logger *zap.Logger) *Repository {
 }
 
 // CreatePayment creates a new payment record
-func (r *Repository) CreatePayment(ctx context.Context, orderID uuid.UUID, amountCents int, currency string) (*Payment, error) {
+func (r *Repository) CreatePayment(ctx context.Context, orderID uuid.UUID, amountCents int, currency string, providerName ProviderName, paymentMethod string) (*Payment, error) {
 	var payment Payment
+	pn := string(providerName)
+	if pn == "" {
+		pn = string(ProviderMock)
+	}
 	err := r.db.QueryRow(
 		ctx,
-		`INSERT INTO payments.payments (order_id, amount_cents, currency, status) 
-		 VALUES ($1, $2, $3, $4) 
-		 RETURNING id, order_id, amount_cents, currency, status, created_at, updated_at`,
-		orderID, amountCents, currency, PaymentStatusPending,
-	).Scan(&payment.ID, &payment.OrderID, &payment.AmountCents, &payment.Currency, &payment.Status, &payment.CreatedAt, &payment.UpdatedAt)
+		`INSERT INTO payments.payments (order_id, amount_cents, currency, status, provider_name, payment_method) 
+		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')) 
+		 RETURNING id, order_id, amount_cents, currency, status, provider_name, COALESCE(transaction_id, ''), COALESCE(payment_method, ''), created_at, updated_at`,
+		orderID, amountCents, currency, PaymentStatusPending, pn, paymentMethod,
+	).Scan(&payment.ID, &payment.OrderID, &payment.AmountCents, &payment.Currency, &payment.Status, &payment.ProviderName, &payment.TransactionID, &payment.PaymentMethod, &payment.CreatedAt, &payment.UpdatedAt)
 
 	if err != nil {
 		return nil, fmt.Errorf("failed to create payment: %w", err)
@@ -53,11 +57,11 @@ func (r *Repository) GetPaymentByID(ctx context.Context, paymentID uuid.UUID) (*
 	var payment Payment
 	err := r.db.QueryRow(
 		ctx,
-		`SELECT id, order_id, amount_cents, currency, status, created_at, updated_at 
+		`SELECT id, order_id, amount_cents, currency, status, provider_name, COALESCE(transaction_id, ''), COALESCE(payment_method, ''), created_at, updated_at 
 		 FROM payments.payments 
 		 WHERE id = $1`,
 		paymentID,
-	).Scan(&payment.ID, &payment.OrderID, &payment.AmountCents, &payment.Currency, &payment.Status, &payment.CreatedAt, &payment.UpdatedAt)
+	).Scan(&payment.ID, &payment.OrderID, &payment.AmountCents, &payment.Currency, &payment.Status, &payment.ProviderName, &payment.TransactionID, &payment.PaymentMethod, &payment.CreatedAt, &payment.UpdatedAt)
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -74,13 +78,13 @@ func (r *Repository) GetPaymentByOrderID(ctx context.Context, orderID uuid.UUID)
 	var payment Payment
 	err := r.db.QueryRow(
 		ctx,
-		`SELECT id, order_id, amount_cents, currency, status, created_at, updated_at 
+		`SELECT id, order_id, amount_cents, currency, status, provider_name, COALESCE(transaction_id, ''), COALESCE(payment_method, ''), created_at, updated_at 
 		 FROM payments.payments 
 		 WHERE order_id = $1 
 		 ORDER BY created_at DESC 
 		 LIMIT 1`,
 		orderID,
-	).Scan(&payment.ID, &payment.OrderID, &payment.AmountCents, &payment.Currency, &payment.Status, &payment.CreatedAt, &payment.UpdatedAt)
+	).Scan(&payment.ID, &payment.OrderID, &payment.AmountCents, &payment.Currency, &payment.Status, &payment.ProviderName, &payment.TransactionID, &payment.PaymentMethod, &payment.CreatedAt, &payment.UpdatedAt)
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -110,6 +114,24 @@ func (r *Repository) UpdatePaymentStatus(ctx context.Context, paymentID uuid.UUI
 		return ErrPaymentNotFound
 	}
 
+	return nil
+}
+
+// SetProviderTransactionID stores the PSP reference (e.g. Stripe PaymentIntent id) after authorize.
+func (r *Repository) SetProviderTransactionID(ctx context.Context, paymentID uuid.UUID, transactionID string) error {
+	result, err := r.db.Exec(
+		ctx,
+		`UPDATE payments.payments 
+		 SET transaction_id = $1, updated_at = NOW() 
+		 WHERE id = $2`,
+		transactionID, paymentID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to set transaction id: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return ErrPaymentNotFound
+	}
 	return nil
 }
 

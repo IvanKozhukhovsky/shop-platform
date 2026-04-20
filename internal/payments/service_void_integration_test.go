@@ -68,15 +68,28 @@ func TestVoid_AuthorizedPayment(t *testing.T) {
 	if _, err := pool.Exec(ctx, string(voided)); err != nil {
 		t.Fatalf("apply 002: %v", err)
 	}
+	p004, err := os.ReadFile("../../infra/sql/payments/004_provider_name.up.sql")
+	if err != nil {
+		t.Fatalf("read 004: %v", err)
+	}
+	if _, err := pool.Exec(ctx, string(p004)); err != nil {
+		t.Fatalf("apply 004: %v", err)
+	}
+
+	t.Setenv("PAYMENT_PROVIDER", "mock")
 
 	log := zaptest.NewLogger(t)
 	repo := NewRepository(pool, log)
-	svc := NewService(repo, log, NewMetrics(), 24*time.Hour)
+	reg, err := NewProviderRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(repo, log, NewMetrics(), 24*time.Hour, reg)
 
 	orderID := uuid.New()
 	paymentID := uuid.New()
 	_, err = pool.Exec(ctx,
-		`INSERT INTO payments.payments (id, order_id, amount_cents, currency, status) VALUES ($1,$2,500,'USD','authorized')`,
+		`INSERT INTO payments.payments (id, order_id, amount_cents, currency, status, provider_name) VALUES ($1,$2,500,'USD','authorized','mock')`,
 		paymentID, orderID,
 	)
 	if err != nil {
