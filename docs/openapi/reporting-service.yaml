@@ -75,6 +75,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  # API Gateway: `/reports` prefix is stripped before proxying to this service.
+  /reports/api/v1/reports/sales:
+    $ref: '#/paths/~1api~1v1~1reports~1sales'
+  /reports/api/v1/reports/orders/by-status:
+    $ref: '#/paths/~1api~1v1~1reports~1orders~1by-status'
+
 components:
   schemas:
     SalesReportResponse:
