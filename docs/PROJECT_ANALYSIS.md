@@ -67,7 +67,7 @@
 - **docs/QUICK_START.md** — пошаговый запуск инфраструктуры и сервисов.
 - **docs/API_USAGE_GUIDE.md** — полное описание API (auth, catalog, inventory, orders, payments, reporting).
 - **docs/** — гайды по Kafka consumer lag, OpenTelemetry, Prometheus.
-- **OpenAPI** — спецификации в `docs/openapi/` (auth, catalog, inventory, payments, reporting).
+- **OpenAPI** — спецификации в `docs/openapi/` (auth, catalog, inventory, orders, payments, notification, reporting, **api-gateway**).
 - **CI (GitHub Actions)** — линт (golangci-lint), unit-тесты, сборка бинарников и Docker-образов, публикация в GHCR.
 
 ---

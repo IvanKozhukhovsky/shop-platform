@@ -34,6 +34,7 @@
 - **[Логи и trace_id](docs/LOG_AGGREGATION.md)** - корреляция с трейсами
 - **[OpenTelemetry Troubleshooting](docs/otel-troubleshooting.md)** - Решение проблем с трейсингом
 - **[GitOps и секреты](deploy/k8s/gitops/README.md)** - Argo CD, External Secrets
+- **OpenAPI** (`docs/openapi/`) — спецификации сервисов и агрегат **[API Gateway](docs/openapi/api-gateway.yaml)** (все маршруты через единую точку входа)
 
 ## Быстрый старт
 

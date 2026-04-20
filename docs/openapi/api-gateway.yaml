@@ -1,0 +1,127 @@
+openapi: 3.0.3
+info:
+  title: Shop Platform API (API Gateway)
+  description: |
+    Single entry point aggregating public HTTP routes exposed through **api-gateway** (port 8080 by default).
+
+    Paths are composed from per-service OpenAPI files in this directory via `$ref` (no duplication).
+    The gateway validates JWT on protected routes; obtain tokens via `/auth/login` or `/auth/register`.
+
+    **Alternate prefixes:** some backends are also mounted under legacy prefixes (e.g. `/catalog/*` vs `/api/v1/products/*`).
+    Prefer `/api/v1/...` paths for new integrations.
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:8080
+    description: API Gateway (default)
+  - url: http://api-gateway:8080
+    description: Docker / Kubernetes service name
+
+tags:
+  - name: Authentication
+    description: Public auth endpoints (no JWT)
+  - name: Products
+  - name: Stocks
+  - name: Reservations
+  - name: Orders
+  - name: payments
+  - name: Webhooks
+  - name: Reports
+  - name: Operations
+    description: Health, readiness, metrics
+
+paths:
+  /health:
+    get:
+      summary: Gateway liveness
+      operationId: gatewayHealth
+      tags:
+        - Operations
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /ready:
+    get:
+      summary: Gateway readiness
+      operationId: gatewayReady
+      tags:
+        - Operations
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ready
+
+  /metrics:
+    get:
+      summary: Prometheus metrics (gateway)
+      operationId: gatewayMetrics
+      tags:
+        - Operations
+      responses:
+        '200':
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /auth/register:
+    $ref: './auth-service.yaml#/paths/~1auth~1register'
+  /auth/login:
+    $ref: './auth-service.yaml#/paths/~1auth~1login'
+  /auth/refresh:
+    $ref: './auth-service.yaml#/paths/~1auth~1refresh'
+  /auth/me:
+    $ref: './auth-service.yaml#/paths/~1auth~1me'
+
+  /api/v1/products:
+    $ref: './catalog-service.yaml#/paths/~1api~1v1~1products'
+  /api/v1/products/{id}:
+    $ref: './catalog-service.yaml#/paths/~1api~1v1~1products~1{id}'
+
+  /api/v1/stocks/adjust:
+    $ref: './inventory-service.yaml#/paths/~1api~1v1~1stocks~1adjust'
+  /api/v1/reservations:
+    $ref: './inventory-service.yaml#/paths/~1api~1v1~1reservations'
+  /api/v1/reservations/{id}:
+    $ref: './inventory-service.yaml#/paths/~1api~1v1~1reservations~1{id}'
+
+  /api/v1/orders:
+    $ref: './orders-service.yaml#/paths/~1api~1v1~1orders'
+  /api/v1/orders/{id}:
+    $ref: './orders-service.yaml#/paths/~1api~1v1~1orders~1{id}'
+  /api/v1/orders/{id}/cancel:
+    $ref: './orders-service.yaml#/paths/~1api~1v1~1orders~1{id}~1cancel'
+
+  /api/v1/payments/authorize:
+    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1authorize'
+  /api/v1/payments/capture:
+    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1capture'
+  /api/v1/payments/refund:
+    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1refund'
+  /api/v1/payments/void:
+    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1void'
+
+  /api/v1/webhooks/test:
+    $ref: './notification-service.yaml#/paths/~1api~1v1~1webhooks~1test'
+
+  /api/v1/reports/sales:
+    $ref: './reporting-service.yaml#/paths/~1api~1v1~1reports~1sales'
+  /api/v1/reports/orders/by-status:
+    $ref: './reporting-service.yaml#/paths/~1api~1v1~1reports~1orders~1by-status'

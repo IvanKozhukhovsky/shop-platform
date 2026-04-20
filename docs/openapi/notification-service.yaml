@@ -1,0 +1,131 @@
+openapi: 3.0.3
+info:
+  title: Notification Service API
+  description: |
+    Consumes order events from Kafka and delivers webhooks. Exposes a test endpoint for webhook
+    delivery verification. Default HTTP port in this repository is **8086** (see Taskfile / gateway config).
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:8086
+    description: Local development server
+  - url: http://notification-service:8086
+    description: Docker / Kubernetes service name
+
+paths:
+  /health:
+    get:
+      summary: Liveness probe
+      operationId: notificationHealth
+      tags:
+        - Operations
+      responses:
+        '200':
+          description: Service is running
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /ready:
+    get:
+      summary: Readiness probe
+      operationId: notificationReady
+      tags:
+        - Operations
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ready
+        '503':
+          description: Not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
+  /metrics:
+    get:
+      summary: Prometheus metrics
+      operationId: notificationMetrics
+      tags:
+        - Operations
+      responses:
+        '200':
+          description: Prometheus text exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/v1/webhooks/test:
+    post:
+      summary: Send a test webhook
+      description: POSTs the given payload to the URL and returns success and HTTP status from the callee.
+      operationId: testWebhook
+      tags:
+        - Webhooks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookTestRequest'
+      responses:
+        '200':
+          description: Attempt finished (check `success` and `message` for outcome)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookTestResponse'
+        '400':
+          description: Invalid body or missing URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  schemas:
+    WebhookTestRequest:
+      type: object
+      required:
+        - url
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Target URL to POST the payload to
+        payload:
+          type: object
+          additionalProperties: true
+          description: JSON body sent to the webhook URL
+
+    WebhookTestResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        message:
+          type: string
+        status_code:
+          type: integer
+          description: HTTP status from the webhook target (if available)
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
