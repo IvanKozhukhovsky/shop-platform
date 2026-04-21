@@ -11,7 +11,7 @@ import (
 type ProviderName string
 
 const (
-	ProviderMock  ProviderName = "mock"
+	ProviderMock   ProviderName = "mock"
 	ProviderStripe ProviderName = "stripe"
 )
 

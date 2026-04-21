@@ -152,10 +152,12 @@ func (s *StripeProvider) postForm(ctx context.Context, path string, form url.Val
 	if err != nil {
 		return 0, nil, fmt.Errorf("stripe: request: %w", err)
 	}
-	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return 0, nil, err
+	}
+	if err := resp.Body.Close(); err != nil {
+		return 0, nil, fmt.Errorf("stripe: close response body: %w", err)
 	}
 	return resp.StatusCode, body, nil
 }
@@ -167,9 +169,9 @@ type stripePaymentIntent struct {
 }
 
 type stripeErr struct {
-	Type    string `json:"type"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Type        string `json:"type"`
+	Code        string `json:"code"`
+	Message     string `json:"message"`
 	DeclineCode string `json:"decline_code"`
 }
 

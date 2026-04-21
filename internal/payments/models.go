@@ -20,24 +20,24 @@ const (
 
 // Payment represents a payment record
 type Payment struct {
-	ID              uuid.UUID
-	OrderID         uuid.UUID
-	AmountCents     int
-	Currency        string
-	Status          PaymentStatus
-	ProviderName    ProviderName
-	TransactionID   string // PSP reference (e.g. Stripe PaymentIntent id)
-	PaymentMethod   string // optional, provider-specific token/id from client
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID            uuid.UUID
+	OrderID       uuid.UUID
+	AmountCents   int
+	Currency      string
+	Status        PaymentStatus
+	ProviderName  ProviderName
+	TransactionID string // PSP reference (e.g. Stripe PaymentIntent id)
+	PaymentMethod string // optional, provider-specific token/id from client
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // AuthorizeRequest represents request for payment authorization
 type AuthorizeRequest struct {
-	OrderID        uuid.UUID `json:"order_id"`
-	AmountCents    int       `json:"amount_cents"`
-	Currency       string    `json:"currency,omitempty"`
-	PaymentMethod  string    `json:"payment_method,omitempty"` // e.g. Stripe pm_... when using Stripe
+	OrderID       uuid.UUID `json:"order_id"`
+	AmountCents   int       `json:"amount_cents"`
+	Currency      string    `json:"currency,omitempty"`
+	PaymentMethod string    `json:"payment_method,omitempty"` // e.g. Stripe pm_... when using Stripe
 }
 
 // AuthorizeResponse represents response for payment authorization
