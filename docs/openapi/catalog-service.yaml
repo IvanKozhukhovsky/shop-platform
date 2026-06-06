@@ -227,6 +227,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  # API Gateway strips one path segment (e.g. `/catalog`) before proxying; backend still receives `/api/v1/...`.
+  /catalog/api/v1/products:
+    $ref: '#/paths/~1api~1v1~1products'
+  /catalog/api/v1/products/{id}:
+    $ref: '#/paths/~1api~1v1~1products~1{id}'
+
 components:
   schemas:
     ProductResponse:

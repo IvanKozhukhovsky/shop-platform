@@ -207,6 +207,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  # API Gateway: `/payments` prefix is stripped before proxying to this service.
+  /payments/api/v1/payments/authorize:
+    $ref: '#/paths/~1api~1v1~1payments~1authorize'
+  /payments/api/v1/payments/capture:
+    $ref: '#/paths/~1api~1v1~1payments~1capture'
+  /payments/api/v1/payments/refund:
+    $ref: '#/paths/~1api~1v1~1payments~1refund'
+  /payments/api/v1/payments/void:
+    $ref: '#/paths/~1api~1v1~1payments~1void'
+
 components:
   schemas:
     AuthorizeRequest:
