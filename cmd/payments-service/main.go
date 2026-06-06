@@ -119,7 +119,12 @@ func main() {
 	// Компоненты
 	repo := payments.NewRepository(pool, log)
 	metrics := payments.NewMetrics()
-	service := payments.NewService(repo, log, metrics, cfg.IdempotencyTTL)
+	providerRegistry, err := payments.NewProviderRegistry()
+	if err != nil {
+		log.Fatal("failed to init payment providers", zap.Error(err))
+	}
+	log.Info("payment provider configured", zap.String("provider", string(providerRegistry.DefaultName())))
+	service := payments.NewService(repo, log, metrics, cfg.IdempotencyTTL, providerRegistry)
 	handler := payments.NewHandler(service, log)
 
 	// Outbox worker (со своим Start/Stop)

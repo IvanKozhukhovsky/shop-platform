@@ -14,7 +14,10 @@ paths:
   /api/v1/payments/authorize:
     post:
       summary: Authorize a payment
-      description: Authorizes a payment for an order (PSP emulation)
+      description: |
+        Authorizes a payment for an order. Behavior depends on PAYMENT_PROVIDER:
+        mock — probabilistic emulation; stripe — real Stripe PaymentIntent (manual capture).
+        For Stripe, request body must include payment_method (Stripe PaymentMethod id).
       operationId: authorizePayment
       tags:
         - payments
@@ -45,7 +48,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '402':
-          description: Payment authorization failed (PSP emulation)
+          description: Payment authorization declined by PSP
           content:
             application/json:
               schema:
@@ -91,7 +94,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '402':
-          description: Payment capture failed (PSP emulation)
+          description: Payment capture declined by PSP
           content:
             application/json:
               schema:
@@ -143,7 +146,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '402':
-          description: Payment refund failed (PSP emulation)
+          description: Payment refund declined by PSP
           content:
             application/json:
               schema:
@@ -237,6 +240,10 @@ components:
           type: string
           default: USD
           description: Currency code (ISO 4217)
+        payment_method:
+          type: string
+          description: |
+            Provider-specific payment instrument id (required when PAYMENT_PROVIDER=stripe; e.g. pm_...).
 
     AuthorizeResponse:
       type: object
