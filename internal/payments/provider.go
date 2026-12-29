@@ -43,17 +43,18 @@ type PaymentProvider interface {
 
 // OperationID is stable across retries, including recovery after a process crash.
 type ProviderInput struct {
-	OperationID       uuid.UUID
-	InternalPaymentID uuid.UUID
-	OrderID           uuid.UUID
-	AmountCents       int
-	Currency          string
-	MethodID          string
-	CaptureMode       string
-	PaymentMethod     string
-	ProviderPaymentID string
-	legacyMethodForm  bool
-	customer          string // Resolved only by Payments for a saved instrument.
+	OperationID          uuid.UUID
+	InternalPaymentID    uuid.UUID
+	OrderID              uuid.UUID
+	AmountCents          int
+	Currency             string
+	MethodID             string
+	CaptureMode          string
+	PaymentMethod        string
+	ProviderPaymentID    string
+	legacyMethodForm     bool
+	explicitRefundAmount bool
+	customer             string // Resolved only by Payments for a saved instrument.
 }
 
 type ProviderAuthorizeInput = ProviderInput

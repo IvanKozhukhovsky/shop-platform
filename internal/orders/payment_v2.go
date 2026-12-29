@@ -85,7 +85,7 @@ func (c *HTTPPaymentClient) executeV2(ctx context.Context, o *Order) (paymentRes
 	if err != nil {
 		// Commands that lost a race can be compensated only after the
 		// original attempt has been verified in this exact scope.
-		if operation == void && code == http.StatusConflict {
+		if (operation == void || operation == refund) && code == http.StatusConflict {
 			actual, readErr := c.Read(ctx, o)
 			if readErr == nil && actual.Data.PaymentVersion > o.paymentVersion {
 				return paymentResult{snapshot: &actual}, nil
@@ -229,6 +229,12 @@ func (o *Order) applySnapshot(d paymentv2.Data) error {
 	if d.PaymentVersion <= o.paymentVersion || o.Status == OrderStatusFailed || o.Status == OrderStatusCancelled || o.PaymentStatus == "failed" || o.PaymentStatus == "voided" {
 		return nil
 	}
+	if d.Operation == refund {
+		return o.applyRefund(d)
+	}
+	if d.RefundAmountMinor != 0 || d.RefundedAmountMinor != 0 || o.operation == refund {
+		return errRefundSnapshot
+	}
 	if o.operationID != uuid.Nil && o.operationID != d.OperationID && o.operation == d.Operation {
 		switch o.PaymentStatus {
 		case "processing", "capturing", "requires_action", "void_pending", "refund_pending":
@@ -247,7 +253,7 @@ func (o *Order) applySnapshot(d paymentv2.Data) error {
 		if o.Status != OrderStatusPending || (o.command != capture && o.PaymentStatus != "capturing" && !o.CancellationPending) {
 			return errors.New("unexpected capture result")
 		}
-	case void, refund:
+	case void:
 		pending := d.Operation + "_pending"
 		if !o.CancellationPending || (o.command != d.Operation && o.PaymentStatus != pending) {
 			return errors.New("unexpected cancellation result")
@@ -271,12 +277,10 @@ func (o *Order) applySnapshot(d paymentv2.Data) error {
 			}
 		} else if o.command == d.Operation || (o.CancellationPending && d.Operation == capture) {
 			o.command = ""
-			o.PaymentStatus = map[string]string{capture: "capturing", refund: "refund_pending", void: "void_pending"}[d.Operation]
+			o.PaymentStatus = map[string]string{capture: "capturing", void: "void_pending"}[d.Operation]
 		}
 	case "succeeded", "declined":
 		switch {
-		case d.Operation == refund && d.OperationStatus == "declined":
-			o.declineCancellation()
 		case d.Operation == void && d.Status == "authorized":
 			o.declineCancellation()
 			o.PaymentStatus = "authorized"

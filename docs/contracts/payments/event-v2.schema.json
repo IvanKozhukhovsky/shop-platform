@@ -41,8 +41,12 @@
       "data": { "properties": { "status": { "const": "authorized" }, "operation_status": { "const": "succeeded" } } }
     } },
     { "properties": {
+      "event_type": { "const": "payment.partially_refunded" },
+      "data": { "properties": { "operation": { "const": "refund" }, "status": { "const": "captured" }, "operation_status": { "const": "succeeded" } } }
+    } },
+    { "properties": {
       "event_type": { "const": "payment.captured" },
-      "data": { "properties": { "status": { "const": "captured" }, "operation_status": { "const": "succeeded" } } }
+      "data": { "properties": { "operation": { "enum": ["create", "capture"] }, "status": { "const": "captured" }, "operation_status": { "const": "succeeded" } } }
     } },
     { "properties": {
       "event_type": { "const": "payment.failed" },

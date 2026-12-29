@@ -50,8 +50,11 @@ type ErrorResponse struct {
 
 // Order events carry the order snapshot. Older events may omit the total.
 type orderEvent struct {
-	OrderID     uuid.UUID `json:"order_id"`
-	TotalCents  *int64    `json:"total_cents"`
-	Currency    string    `json:"currency"`
-	ConfirmedAt time.Time `json:"confirmed_at"`
+	OrderID             uuid.UUID `json:"order_id"`
+	TotalCents          *int64    `json:"total_cents"`
+	Currency            string    `json:"currency"`
+	ConfirmedAt         time.Time `json:"confirmed_at"`
+	PaymentID           uuid.UUID `json:"payment_id"`
+	PaymentVersion      int64     `json:"payment_version"`
+	RefundedAmountMinor int64     `json:"refunded_amount_minor"`
 }

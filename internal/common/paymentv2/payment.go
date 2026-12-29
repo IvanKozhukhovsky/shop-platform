@@ -24,18 +24,20 @@ type Create struct {
 
 type Data struct {
 	scope.Pair
-	ExternalOrderID string    `json:"external_order_id"`
-	PaymentID       uuid.UUID `json:"payment_id"`
-	PaymentVersion  int64     `json:"payment_version"`
-	OperationID     uuid.UUID `json:"operation_id"`
-	Operation       string    `json:"operation"`
-	OperationStatus string    `json:"operation_status"`
-	Status          string    `json:"status"`
-	AmountMinor     int       `json:"amount_minor"`
-	Currency        string    `json:"currency"`
-	MethodID        string    `json:"method_id"`
-	CaptureMode     string    `json:"capture_mode"`
-	Reason          string    `json:"reason,omitempty"`
+	ExternalOrderID     string    `json:"external_order_id"`
+	PaymentID           uuid.UUID `json:"payment_id"`
+	PaymentVersion      int64     `json:"payment_version"`
+	OperationID         uuid.UUID `json:"operation_id"`
+	Operation           string    `json:"operation"`
+	OperationStatus     string    `json:"operation_status"`
+	Status              string    `json:"status"`
+	AmountMinor         int       `json:"amount_minor"`
+	Currency            string    `json:"currency"`
+	MethodID            string    `json:"method_id"`
+	CaptureMode         string    `json:"capture_mode"`
+	Reason              string    `json:"reason,omitempty"`
+	RefundAmountMinor   int       `json:"refund_amount_minor,omitempty"`
+	RefundedAmountMinor int       `json:"refunded_amount_minor,omitempty"`
 }
 
 type NextAction struct {

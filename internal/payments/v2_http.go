@@ -37,6 +37,7 @@ func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
 	r.Post(base+"/methods", h.scoped(policy, "methods"))
 	r.Post(base, h.scoped(policy, "create"))
 	r.Get(base+"/{payment_id}", h.scoped(policy, "read"))
+	r.Get(base+"/{payment_id}/refunds", h.scoped(policy, "refunds"))
 	r.Post(base+"/{payment_id}/operations", h.scoped(policy, "operation"))
 }
 
@@ -49,15 +50,28 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 			return
 		}
 		action := route
+		var requested *refundRequest
+		if route == "refunds" {
+			action = "read"
+		}
 		if action == "operation" {
 			var command struct {
 				Operation string `json:"operation"`
+				Amount    *int   `json:"amount_minor"`
+				Currency  string `json:"currency"`
 			}
 			if !decodeV2(w, r, &command) || (command.Operation != capture && command.Operation != void && command.Operation != refund) {
 				h.v2Error(w, errInvalidRequest)
 				return
 			}
 			action = command.Operation
+			if command.Amount != nil || command.Currency != "" {
+				if action != refund || command.Amount == nil || !validAmount(*command.Amount, command.Currency) {
+					h.v2Error(w, errInvalidRequest)
+					return
+				}
+				requested = &refundRequest{Amount: *command.Amount, Currency: command.Currency}
+			}
 		}
 		if code := policy.Check(r, pair, "payments."+action); code != 0 {
 			w.WriteHeader(code)
@@ -92,6 +106,15 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 				return
 			}
 		}
+		if route == "refunds" {
+			report, err := h.service.repo.refundSummary(r.Context(), pair, id)
+			if err != nil {
+				h.v2Error(w, err)
+				return
+			}
+			h.respond(w, http.StatusOK, report)
+			return
+		}
 		if route == "read" {
 			state, err := h.service.repo.snapshot(r.Context(), pair, id)
 			if err != nil {
@@ -106,7 +129,7 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 			h.v2Error(w, errInvalidRequest)
 			return
 		}
-		op := &operation{Pair: pair, Kind: action, Key: key, PaymentID: id}
+		op := &operation{Pair: pair, Kind: action, Key: key, PaymentID: id, requested: requested}
 		if route == "create" {
 			in := new(paymentv2.Create)
 			if !decodeV2(w, r, in) {
@@ -186,7 +209,8 @@ func (s *Service) executeV2(ctx context.Context, op *operation) error {
 		Command string
 		ID      uuid.UUID
 		Create  *paymentv2.Create
-	}{op.Kind, op.PaymentID, op.Create})
+		Refund  *refundRequest `json:",omitempty"`
+	}{op.Kind, op.PaymentID, op.Create, op.requested})
 	if err != nil {
 		return err
 	}
@@ -214,6 +238,8 @@ func (h *Handler) v2Error(w http.ResponseWriter, err error) {
 		status, code = http.StatusBadRequest, "invalid_request"
 	case errors.Is(err, errKeyExpired):
 		status, code = http.StatusConflict, "key_expired"
+	case errors.Is(err, errRefundBalance):
+		status, code = http.StatusConflict, "insufficient_refundable_balance"
 	case errors.Is(err, errConflict):
 		status, code = http.StatusConflict, "key_conflict"
 	case errors.As(err, &conflict), errors.Is(err, errInstrumentState):

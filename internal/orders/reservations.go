@@ -39,6 +39,9 @@ func (s *Service) ProcessDuePayments(ctx context.Context) error {
 	for _, pair := range s.repo.pairs {
 		ctx := scope.WithContext(ctx, pair)
 		if pair.Valid() {
+			if err := s.reconcileRefunds(ctx); err != nil {
+				failures = append(failures, err)
+			}
 			ids, err := s.repo.claimExpired(ctx)
 			if err != nil {
 				failures = append(failures, err)

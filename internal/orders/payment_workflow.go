@@ -25,6 +25,10 @@ func (o *Order) requestCancellation() error {
 	if o.Status == OrderStatusFailed || (o.Status == OrderStatusConfirmed && o.LatestPaymentID == uuid.Nil) {
 		return ErrCancellationDeclined
 	}
+	if o.Valid() && o.PaymentStatus == "refunded" && o.RefundedAmountMinor == o.TotalCents {
+		o.finish(OrderStatusCancelled, o.cancellationReason())
+		return nil
+	}
 	if o.LatestPaymentID == uuid.Nil || (o.Valid() && (o.PaymentStatus == "failed" || o.PaymentStatus == "voided" ||
 		(o.command == authorize && o.commandTries == 0))) {
 		// The row lock prevents a worker from claiming an unsent command.
@@ -75,6 +79,7 @@ func (o *Order) applyPaymentStatus(status string) {
 	if status == "refunded" {
 		if o.CancellationPending && (o.command == refund || o.PaymentStatus == "refund_pending") {
 			o.PaymentStatus = status
+			o.RefundedAmountMinor = o.TotalCents
 			o.finish(OrderStatusCancelled, o.cancellationReason())
 		}
 		return
@@ -116,12 +121,26 @@ func (o *Order) applyPaymentStatus(status string) {
 
 func (o *Order) applyResponse(sent *Order, result paymentResult) error {
 	// Kafka or a concurrent cancellation may already have superseded this command.
+	if result.snapshot != nil && sent.command == refund && o.PaymentStatus == "refund_pending" &&
+		o.LatestPaymentID == sent.LatestPaymentID && o.paymentKey(refund) == sent.paymentKey(refund) {
+		// Kafka may have acknowledged this refund before the POST completed.
+		return o.applySnapshot(result.snapshot.Data)
+	}
 	if o.LatestPaymentID != sent.LatestPaymentID || o.command != sent.command ||
 		o.paymentKey(o.command) != sent.paymentKey(sent.command) {
 		return nil
 	}
 	if result.snapshot != nil {
-		return o.applySnapshot(result.snapshot.Data)
+		d := result.snapshot.Data
+		// A retry under this exact key can replay a definitive decline
+		// older than an unrelated subsequent refund. Retire that command
+		// without overwriting the newer payment version or its balance.
+		if sent.command == refund && d.Operation == refund && d.OperationStatus == "declined" &&
+			d.PaymentVersion <= sent.paymentVersion && o.PaymentStatus == "captured" && matchesSnapshot(o, d) {
+			o.declineCancellation()
+			return nil
+		}
+		return o.applySnapshot(d)
 	}
 	if result.declined {
 		if o.command == refund || o.command == void {

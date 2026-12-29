@@ -139,7 +139,7 @@ func TestAdoptReporting(t *testing.T) {
 		SELECT gen_random_uuid(),'order.confirmed',order_id,now() FROM reporting.order_states`); err != nil {
 		t.Fatal(err)
 	}
-	testutil.Migrate(t, pool, "reporting", 2, 0)
+	testutil.Migrate(t, pool, "reporting", 2, 3)
 	down, err := os.ReadFile("../../infra/sql/reporting/003_store_scope.down.sql")
 	if err != nil {
 		t.Fatal(err)

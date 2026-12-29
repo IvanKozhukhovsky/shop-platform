@@ -37,26 +37,30 @@ type Order struct {
 
 // orderState is persisted under a row lock together with any resulting order event.
 type orderState struct {
-	ReservationExpiresAt time.Time
-	attemptNo            int
-	commandTries         int
-	needsReview          bool
-	retryKeyHash         string
-	requestHash          string
-	paymentVersion       int64
-	operationID          uuid.UUID
-	operation            string
-	Status               OrderStatus
-	LatestPaymentID      uuid.UUID
-	PaymentStatus        string
-	paymentMethod        string
-	savedInstrumentID    uuid.UUID
-	clientSecret         string
-	nextActionURL        string
-	CancellationPending  bool
-	cancellationAttempt  int
-	command              string
-	reason               string // only for the current status event
+	RefundedAmountMinor      int
+	PendingRefundAmountMinor int
+	pendingRefundOwned       bool
+	saleConfirmedAt          time.Time
+	ReservationExpiresAt     time.Time
+	attemptNo                int
+	commandTries             int
+	needsReview              bool
+	retryKeyHash             string
+	requestHash              string
+	paymentVersion           int64
+	operationID              uuid.UUID
+	operation                string
+	Status                   OrderStatus
+	LatestPaymentID          uuid.UUID
+	PaymentStatus            string
+	paymentMethod            string
+	savedInstrumentID        uuid.UUID
+	clientSecret             string
+	nextActionURL            string
+	CancellationPending      bool
+	cancellationAttempt      int
+	command                  string
+	reason                   string // only for the current status event
 }
 
 // OrderItem represents an item in an order
@@ -106,26 +110,29 @@ type OrderItemRequest struct {
 
 // OrderResponse represents the response for order operations
 type OrderResponse struct {
-	ReservationExpiresAt time.Time             `json:"reservation_expires_at,omitzero"`
-	CanRetry             bool                  `json:"can_retry"`
-	NextAction           *paymentv2.NextAction `json:"next_action,omitempty"`
-	ApplicationID        uuid.UUID             `json:"application_id,omitzero"`
-	ShopID               uuid.UUID             `json:"shop_id,omitzero"`
-	ID                   uuid.UUID             `json:"id"`
-	UserID               uuid.UUID             `json:"user_id"`
-	Status               string                `json:"status"`
-	TotalCents           int                   `json:"total_cents"`
-	Currency             string                `json:"currency"`
-	MethodID             string                `json:"method_id,omitempty"`
-	CaptureMode          string                `json:"capture_mode,omitempty"`
-	PaymentStatus        string                `json:"payment_status,omitempty"`
-	CancellationPending  bool                  `json:"cancellation_pending"`
-	ClientSecret         string                `json:"client_secret,omitempty"`
-	NextActionURL        string                `json:"next_action_url,omitempty"`
-	LatestPaymentID      uuid.UUID             `json:"latest_payment_id,omitzero"`
-	Items                []OrderItemResponse   `json:"items"`
-	CreatedAt            time.Time             `json:"created_at"`
-	UpdatedAt            time.Time             `json:"updated_at"`
+	RefundedAmountMinor      int                   `json:"refunded_amount_minor"`
+	PendingRefundAmountMinor int                   `json:"pending_refund_amount_minor"`
+	RefundableAmountMinor    int                   `json:"refundable_amount_minor"`
+	ReservationExpiresAt     time.Time             `json:"reservation_expires_at,omitzero"`
+	CanRetry                 bool                  `json:"can_retry"`
+	NextAction               *paymentv2.NextAction `json:"next_action,omitempty"`
+	ApplicationID            uuid.UUID             `json:"application_id,omitzero"`
+	ShopID                   uuid.UUID             `json:"shop_id,omitzero"`
+	ID                       uuid.UUID             `json:"id"`
+	UserID                   uuid.UUID             `json:"user_id"`
+	Status                   string                `json:"status"`
+	TotalCents               int                   `json:"total_cents"`
+	Currency                 string                `json:"currency"`
+	MethodID                 string                `json:"method_id,omitempty"`
+	CaptureMode              string                `json:"capture_mode,omitempty"`
+	PaymentStatus            string                `json:"payment_status,omitempty"`
+	CancellationPending      bool                  `json:"cancellation_pending"`
+	ClientSecret             string                `json:"client_secret,omitempty"`
+	NextActionURL            string                `json:"next_action_url,omitempty"`
+	LatestPaymentID          uuid.UUID             `json:"latest_payment_id,omitzero"`
+	Items                    []OrderItemResponse   `json:"items"`
+	CreatedAt                time.Time             `json:"created_at"`
+	UpdatedAt                time.Time             `json:"updated_at"`
 }
 
 // OrderItemResponse represents a single item in order response
@@ -171,6 +178,11 @@ func (o *Order) ToResponse() OrderResponse {
 		resp.MethodID, resp.CaptureMode = o.MethodID, o.CaptureMode
 		resp.ReservationExpiresAt = o.ReservationExpiresAt
 		resp.CanRetry = o.canRetry()
+		resp.RefundedAmountMinor = o.RefundedAmountMinor
+		resp.PendingRefundAmountMinor = o.PendingRefundAmountMinor
+		if o.PaymentStatus == "captured" || o.PaymentStatus == "refund_pending" {
+			resp.RefundableAmountMinor = o.TotalCents - o.RefundedAmountMinor - o.PendingRefundAmountMinor
+		}
 	}
 	if o.Status == OrderStatusPending && !o.expired() && !o.CancellationPending && o.PaymentStatus == "requires_action" {
 		if o.Valid() {

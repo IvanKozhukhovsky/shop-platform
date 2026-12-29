@@ -156,22 +156,27 @@ const orderColumns = `id, user_id, status, total_cents, currency, latest_payment
     payment_status, payment_method, client_secret, next_action_url, cancellation_pending,
     cancellation_attempt, payment_command, created_at, updated_at, application_id, shop_id,
     payment_version, payment_operation_id, payment_operation, method_id, capture_mode,
-    reservation_expires_at,attempt_no,command_tries,needs_review,saved_instrument_id`
+    reservation_expires_at,attempt_no,command_tries,needs_review,saved_instrument_id,
+    refunded_amount_minor,pending_refund_amount_minor,pending_refund_owned,sale_confirmed_at`
 
 func scanOrder(row pgx.Row) (*Order, error) {
 	var order Order
 	var paymentID, operationID, savedID pgtype.UUID
-	var expiry *time.Time
+	var expiry, confirmed *time.Time
 	err := row.Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &paymentID,
 		&order.PaymentStatus, &order.paymentMethod, &order.clientSecret, &order.nextActionURL,
 		&order.CancellationPending, &order.cancellationAttempt, &order.command, &order.CreatedAt, &order.UpdatedAt,
 		&order.ApplicationID, &order.ShopID, &order.paymentVersion, &operationID, &order.operation, &order.MethodID, &order.CaptureMode,
-		&expiry, &order.attemptNo, &order.commandTries, &order.needsReview, &savedID)
+		&expiry, &order.attemptNo, &order.commandTries, &order.needsReview, &savedID,
+		&order.RefundedAmountMinor, &order.PendingRefundAmountMinor, &order.pendingRefundOwned, &confirmed)
 	if err == pgx.ErrNoRows {
 		return nil, ErrOrderNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if confirmed != nil {
+		order.saleConfirmedAt = *confirmed
 	}
 	if expiry != nil {
 		order.ReservationExpiresAt = *expiry
@@ -301,9 +306,15 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paym
 				return err
 			}
 		}
-		var expiry *time.Time
+		var expiry, confirmed *time.Time
 		if !order.ReservationExpiresAt.IsZero() {
 			expiry = &order.ReservationExpiresAt
+		}
+		if order.Status == OrderStatusConfirmed && order.saleConfirmedAt.IsZero() {
+			order.saleConfirmedAt = time.Now().UTC().Truncate(time.Microsecond)
+		}
+		if !order.saleConfirmedAt.IsZero() {
+			confirmed = &order.saleConfirmedAt
 		}
 		_, err = tx.Exec(ctx, `UPDATE orders SET status=$2, latest_payment_id=$3, payment_status=$4,
             payment_method=$5, client_secret=$6, next_action_url=$7, cancellation_pending=$8,
@@ -312,12 +323,26 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paym
             payment_version=$11,payment_operation_id=$12,payment_operation=$13,
             reservation_expires_at=$16,attempt_no=$17,method_id=$18,capture_mode=$19,needs_review=$20,saved_instrument_id=$21,
             command_tries=CASE WHEN payment_command <> $10 THEN 0 ELSE command_tries END,
+            refunded_amount_minor=$22,pending_refund_amount_minor=$23,pending_refund_owned=$24,sale_confirmed_at=$25,
             updated_at=now() WHERE id=$1 AND application_id=$14 AND shop_id=$15`,
 			id, order.Status, nullUUID(order.LatestPaymentID), order.PaymentStatus, order.paymentMethod,
 			order.clientSecret, order.nextActionURL, order.CancellationPending, order.cancellationAttempt, order.command,
-			order.paymentVersion, nullUUID(order.operationID), order.operation, pair.ApplicationID, pair.ShopID, expiry, order.attemptNo, order.MethodID, order.CaptureMode, order.needsReview, nullUUID(order.savedInstrumentID))
-		if err != nil || order.Status == previous {
+			order.paymentVersion, nullUUID(order.operationID), order.operation, pair.ApplicationID, pair.ShopID, expiry, order.attemptNo, order.MethodID, order.CaptureMode, order.needsReview, nullUUID(order.savedInstrumentID),
+			order.RefundedAmountMinor, order.PendingRefundAmountMinor, order.pendingRefundOwned, confirmed)
+		if err != nil {
 			return err
+		}
+		eventType := "order." + string(order.Status)
+		if order.Status == previous {
+			// A cancellation can compensate a late charge on an order that
+			// never sold. Such a refund must not create a sale in Reporting.
+			if order.Status != OrderStatusConfirmed || order.RefundedAmountMinor <= before.RefundedAmountMinor {
+				return nil
+			}
+			eventType = "order.partially_refunded"
+			if order.RefundedAmountMinor == order.TotalCents {
+				eventType = "order.refunded"
+			}
 		}
 		payload := map[string]interface{}{
 			"order_id": id, "user_id": order.UserID, "total_cents": order.TotalCents,
@@ -329,7 +354,14 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paym
 		if order.LatestPaymentID != uuid.Nil {
 			payload["payment_id"] = order.LatestPaymentID
 		}
-		return addEvent(ctx, tx, "order."+string(order.Status), payload)
+		if order.Valid() && order.paymentVersion > 0 {
+			payload["payment_version"] = order.paymentVersion
+			payload["refunded_amount_minor"] = order.RefundedAmountMinor
+			if confirmed != nil {
+				payload["confirmed_at"] = *confirmed
+			}
+		}
+		return addEvent(ctx, tx, eventType, payload)
 	})
 	return order, previous, err
 }

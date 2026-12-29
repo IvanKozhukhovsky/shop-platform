@@ -115,7 +115,7 @@ func TestScopedCheckout(t *testing.T) {
 		return name
 	}
 	manifest := map[string]any{"revision": 1, "actor_id": uuid.New(), "connections": []any{
-		map[string]any{"application_id": a.ApplicationID, "shop_id": a.ShopID, "connection_id": uuid.New(), "account_id": "store_a", "mode": "test", "provider": "mock", "enabled": true, "capabilities": []any{
+		map[string]any{"application_id": a.ApplicationID, "shop_id": a.ShopID, "connection_id": uuid.New(), "account_id": "store_a", "partial_refunds": true, "mode": "test", "provider": "mock", "enabled": true, "capabilities": []any{
 			map[string]any{"method_id": "card", "capture_mode": "manual", "currencies": []string{"EUR"}, "minimum_minor": 1, "maximum_minor": 10000},
 		}},
 		map[string]any{"application_id": b.ApplicationID, "shop_id": b.ShopID, "connection_id": uuid.New(), "account_id": "store_b", "mode": "test", "provider": "mock", "enabled": true, "capabilities": []any{
@@ -300,6 +300,7 @@ func TestScopedCheckout(t *testing.T) {
 			}
 		}
 	}
+	expectedRefund := map[scope.Pair]int{}
 	verifyStore := func(pair scope.Pair, sold int, remaining int) {
 		t.Helper()
 		scoped := scope.WithContext(ctx, pair)
@@ -312,7 +313,7 @@ func TestScopedCheckout(t *testing.T) {
 		storeRequest(buyer, pair, "GET", path, "", 403)
 		var report reporting.SalesReportResponse
 		err = json.Unmarshal(storeRequest(staff[pair], pair, "GET", path, "", 200), &report)
-		if err != nil || report.TotalAmount != int64(sold*prices[pair]*2) || report.TotalOrders != sold || report.Currency != currencies[pair] {
+		if err != nil || report.TotalAmount != int64(sold*prices[pair]*2-expectedRefund[pair]) || report.TotalOrders != sold || report.Currency != currencies[pair] {
 			t.Fatalf("wrong sales %v err=%v", report, err)
 		}
 	}
@@ -471,7 +472,50 @@ func TestScopedCheckout(t *testing.T) {
 	if len(snapshot.Items) != 1 || snapshot.Items[0].PriceCents != prices[a] || snapshot.Items[0].Currency != currencies[a] {
 		t.Fatal("order lost its original offer")
 	}
+	// A merchant refund is independent of the buyer's cancellation.
+	// Replay both event streams and then cancel only the remaining balance.
+	key, ok := paymentAccess.Token(a, "payments.refund")
+	if !ok {
+		t.Fatal("missing refund grant")
+	}
+	refundPath := a.Path() + "/payments/" + first.LatestPaymentID.String() + "/operations"
+	for range 2 {
+		req := httptest.NewRequestWithContext(ctx, "POST", refundPath, strings.NewReader(`{"operation":"refund","amount_minor":1000,"currency":"EUR"}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Idempotency-Key", "return-1")
+		rec := httptest.NewRecorder()
+		paymentRoutes.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("partial refund status %d", rec.Code)
+		}
+	}
+	part := kafka.Event{Topic: a.Topic("payments.events"), SchemaVersion: 2}
+	err = pool.QueryRow(ctx, `SELECT event_id::text, aggregate_id::text,event_type,payload,created_at FROM payments.outbox
+      WHERE application_id=$1 AND shop_id=$2 AND aggregate_id=$3 AND event_type='payment.partially_refunded'`,
+		a.ApplicationID, a.ShopID, first.LatestPaymentID).Scan(&part.EventID, &part.AggregateID, &part.EventType, &part.Data, &part.OccurredAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := svc.HandleEvent(ctx, &part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := request(buyer, a, "GET", ownA, 200)
+	if current.Status != "confirmed" || current.PaymentStatus != "captured" || current.RefundedAmountMinor != 1000 || current.RefundableAmountMinor != 1500 {
+		t.Fatalf("partial refund: %s/%s refunded=%d remaining=%d", current.Status, current.PaymentStatus, current.RefundedAmountMinor, current.RefundableAmountMinor)
+	}
+	deliver(first, "order.partially_refunded")
+	checkReservation(first, "committed")
+	expectedRefund[a] = 1000
+	verifyStore(a, 1, quantities[a]-2)
+	verifyStore(b, 1, quantities[b]-2)
 	request(buyer, a, "POST", ownA+"/cancel", 204)
+	expectedRefund[a] = 0
+	var refunded int
+	if err := pool.QueryRow(ctx, `SELECT sum(amount_minor) FROM payments.refunds WHERE payment_id=$1 AND state='succeeded'`, first.LatestPaymentID).Scan(&refunded); err != nil || refunded != 2500 {
+		t.Fatal("cancellation did not refund exactly the remainder", err)
+	}
 	deliver(first, "order.cancelled")
 	checkReservation(first, "released")
 	checkReservation(second, "committed")

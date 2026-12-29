@@ -225,6 +225,33 @@ paths:
           $ref: '#/components/responses/NotFound'
         '503':
           $ref: '#/components/responses/Unknown'
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/{payment_id}/refunds:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+      - $ref: '#/components/parameters/Payment'
+    get:
+      operationId: getRefunds
+      summary: Получить баланс и до 50 последних возвратов
+      x-required-permission: payments.read
+      responses:
+        '200':
+          description: Баланс по всем операциям в валюте исходного списания
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Refunds'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unknown'
   /api/v2/applications/{application_id}/shops/{shop_id}/payments/{payment_id}/operations:
     parameters:
       - $ref: '#/components/parameters/Application'
@@ -232,10 +259,12 @@ paths:
       - $ref: '#/components/parameters/Payment'
     post:
       operationId: executePaymentOperation
-      summary: Списать всю сумму, отменить попытку до списания или полностью вернуть деньги
+      summary: Списать всю сумму, отменить попытку до списания или вернуть часть либо весь остаток
       description: |
         Требуется ровно то разрешение, которое соответствует operation.
-        Сумма, валюта и подключение берутся из попытки. В режиме automatic вызов capture запрещён.
+        Возврат без суммы возвращает весь остаток. Для частичного возврата передайте
+        amount_minor и исходную currency. На подключении нужно включить partial_refunds.
+        В режиме automatic вызов capture запрещён.
         После 202 окончательный результат void доступен через GET с прежним operation_id.
         При отказе отмены Payments публикует payment.void_failed.
       x-permissions-by-operation:
@@ -571,6 +600,49 @@ components:
       required: [operation]
       properties:
         operation: { enum: [capture, void, refund] }
+        amount_minor:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/amount'
+        currency:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/currency'
+      if:
+        anyOf:
+          - required: [amount_minor]
+          - required: [currency]
+      then:
+        required: [amount_minor, currency]
+        properties:
+          operation: {const: refund}
+    Refunds:
+      type: object
+      additionalProperties: false
+      required: [application_id, shop_id, payment_id, amount_minor, currency, refunded_amount_minor, pending_refund_amount_minor, refundable_amount_minor, refunds]
+      properties:
+        application_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+        shop_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+        payment_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+        amount_minor:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/amount'
+        currency:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/currency'
+        refunded_amount_minor: {type: integer, minimum: 0}
+        pending_refund_amount_minor: {type: integer, minimum: 0}
+        refundable_amount_minor: {type: integer, minimum: 0}
+        refunds:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [operation_id, amount_minor, state]
+            properties:
+              operation_id:
+                $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+              amount_minor:
+                $ref: '../contracts/payments/payment.schema.json#/$defs/amount'
+              state: {enum: [processing, pending, succeeded, declined]}
     Payment:
       type: object
       additionalProperties: false
@@ -615,4 +687,4 @@ components:
       required: [code]
       properties:
         code:
-          enum: [invalid_request, key_conflict, key_expired, invalid_state, outcome_unknown, unavailable]
+          enum: [invalid_request, key_conflict, key_expired, invalid_state, insufficient_refundable_balance, outcome_unknown, unavailable]

@@ -230,6 +230,41 @@ func TestPaymentExamples(t *testing.T) {
 	}
 }
 
+func TestPartialRefundContract(t *testing.T) {
+	c := load(t)
+	cmd := c.schema(t, "paths", commands, "post", "requestBody", "content", "application/json", "schema")
+	validate(t, cmd, object{"operation": "refund", "amount_minor": 1000, "currency": "EUR"})
+	validate(t, cmd, object{"operation": "refund"})
+	for _, bad := range []object{{"operation": "refund", "amount_minor": 1}, {"operation": "refund", "currency": "USD"}, {"operation": "refund", "amount_minor": 0, "currency": "EUR"}, {"operation": "capture", "amount_minor": 2, "currency": "EUR"}} {
+		if cmd.Validate(bad) == nil {
+			t.Fatal("invalid amount accepted")
+		}
+	}
+	e := examples(t, "card")[3].Event
+	e["event_type"] = "payment.partially_refunded"
+	data := at(t, e, "data")
+	data["amount_minor"] = 2500
+	data["status"] = "captured"
+	data["refund_amount_minor"] = 1000
+	data["refunded_amount_minor"] = 1000
+	validate(t, c.v2, e)
+	valid := func() bool { b, err := json.Marshal(e); return err == nil && paymentscontract.ValidEventV2(b) }
+	if !valid() {
+		t.Fatal("partial refund rejected")
+	}
+	for _, wrong := range []int{999, 2500, 2501} {
+		data["refunded_amount_minor"] = wrong
+		if valid() {
+			t.Error("inconsistent refund accepted", wrong)
+		}
+	}
+	data["refunded_amount_minor"] = 1000
+	e["event_type"] = "payment.captured"
+	if valid() {
+		t.Fatal("refund accepted as a second capture")
+	}
+}
+
 func TestOperationBoundaries(t *testing.T) {
 	c := load(t)
 	if !reflect.DeepEqual(c.api["security"], []any{object{"serviceIdentity": []any{}}}) ||

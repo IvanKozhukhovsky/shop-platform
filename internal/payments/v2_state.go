@@ -152,6 +152,15 @@ func finishV2(ctx context.Context, tx pgx.Tx, p *Payment, op *operation, result 
 	d := paymentv2.Data{Pair: p.Pair, ExternalOrderID: p.ExternalOrderID, PaymentID: p.ID, PaymentVersion: p.Version + 1,
 		OperationID: op.ID, Operation: name, OperationStatus: state, Status: string(result.Status),
 		AmountMinor: p.AmountCents, Currency: p.Currency, MethodID: p.MethodID, CaptureMode: p.CaptureMode}
+	if op.Kind == refund {
+		if err := recordRefund(ctx, tx, p, &d); err != nil {
+			return err
+		}
+		if state == "succeeded" && d.RefundedAmountMinor > 0 && d.RefundedAmountMinor < p.AmountCents {
+			d.Status = string(PaymentStatusCaptured)
+			event = "payment.partially_refunded"
+		}
+	}
 	if state == "declined" {
 		d.Reason = "provider_declined"
 		if result.Expired {
@@ -160,7 +169,7 @@ func finishV2(ctx context.Context, tx pgx.Tx, p *Payment, op *operation, result 
 	}
 	op.V2 = paymentv2.Payment{Data: d, NextAction: action}
 	op.Code = code
-	if err := saveStatus(ctx, tx, p, result.Status); err != nil {
+	if err := saveStatus(ctx, tx, p, PaymentStatus(d.Status)); err != nil {
 		return err
 	}
 	if p.Status == PaymentStatusRequiresAction && p.LastOperationID != op.ID {
