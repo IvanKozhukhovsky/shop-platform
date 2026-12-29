@@ -37,11 +37,16 @@ var (
 func PrometheusMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		route := r.URL.Path
 
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(ww, r)
 
+		// RoutePattern is available after routing. Never use customer IDs,
+		// order IDs or arbitrary unmatched paths as time-series labels.
+		route := "unmatched"
+		if rc := chi.RouteContext(r.Context()); rc != nil && rc.RoutePattern() != "" {
+			route = rc.RoutePattern()
+		}
 		duration := time.Since(start).Seconds()
 
 		statusCode := fmt.Sprintf("%d", ww.Status())

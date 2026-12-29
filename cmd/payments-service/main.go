@@ -104,6 +104,10 @@ func main() {
 	if err != nil {
 		log.Fatal("invalid payment access policy", zap.Error(err))
 	}
+	operators, err := scope.LoadOperators(os.Getenv("PAYMENTS_OPERATOR_ACCESS_FILE"), policy)
+	if err != nil {
+		log.Fatal("invalid payment operator access policy", zap.Error(err))
+	}
 	if policy != nil {
 		if err := kafka.RequireMTLS(); err != nil {
 			log.Fatal("invalid Kafka identity", zap.Error(err))
@@ -182,7 +186,7 @@ func main() {
 
 	// HTTP роутер
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
+	r.Use(paymentRequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(common.OTELHTTPMiddleware(serviceName))
@@ -230,6 +234,9 @@ func main() {
 		handler.RegisterRoutes(r)
 	} else {
 		handler.RegisterScopedRoutes(r, policy)
+		if operators != nil {
+			handler.RegisterSupportRoutes(r, operators)
+		}
 	}
 
 	// HTTP сервер
@@ -261,6 +268,18 @@ func main() {
 	}
 
 	log.Info("payments-service stopped")
+}
+
+func paymentRequestID(next http.Handler) http.Handler {
+	withID := middleware.RequestID(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The access log emits this value. Always generate a local ID on
+		// support requests rather than copying a caller-controlled header.
+		if strings.Contains(r.URL.Path, "/support/") {
+			r.Header.Del(middleware.RequestIDHeader)
+		}
+		withID.ServeHTTP(w, r)
+	})
 }
 
 type config struct {

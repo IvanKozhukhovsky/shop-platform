@@ -1,0 +1,283 @@
+package payments
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"shop-platform/internal/common/scope"
+)
+
+// SupportCase contains a deliberately small projection. Never serialize the
+// payment row, Stripe object, idempotency key or cached response to an operator.
+type SupportCase struct {
+	PaymentID         uuid.UUID     `json:"payment_id"`
+	OperationID       uuid.UUID     `json:"operation_id,omitzero"`
+	Provider          ProviderName  `json:"provider"`
+	ProviderReference string        `json:"provider_reference,omitempty"`
+	LocalStatus       PaymentStatus `json:"local_status"`
+	AmountMinor       int           `json:"amount_minor"`
+	Currency          string        `json:"currency"`
+	ObservedStatus    string        `json:"observed_status,omitempty"`
+	ObservedAmount    int           `json:"observed_amount_minor,omitempty"`
+	ObservedCurrency  string        `json:"observed_currency,omitempty"`
+	PendingDelivery   bool          `json:"pending_delivery"`
+	AgeSeconds        int64         `json:"age_seconds"`
+	Finding           string        `json:"finding"`
+}
+
+type SupportReport struct {
+	Cases   []SupportCase `json:"cases"`
+	Scanned int           `json:"scanned"`
+	Next    uuid.UUID     `json:"next_after,omitzero"`
+}
+
+type observation struct {
+	SupportCase
+	intent, refundID, kind string
+	version                int64
+	code                   int
+	busy                   bool
+	result                 *ProviderResult
+	declined               bool
+}
+
+// Limit provider reads even for a merchant with many unresolved attempts.
+// Inspect all statuses, including captured payments whose events were lost.
+const pageSize = 8
+
+func (r *Repository) supportPage(ctx context.Context, pair scope.Pair, provider string, id, after uuid.UUID) ([]observation, error) {
+	rows, err := r.db.Query(ctx, `SELECT p.id,p.provider_name,p.status,p.amount_cents,p.currency,p.payment_version,
+        COALESCE(p.transaction_id,''),COALESCE(p.refund_id,''),COALESCE(k.operation_id,$6::uuid),
+        COALESCE(k.operation,''),COALESCE(k.response_status,-1),
+        COALESCE(k.lease_id IS NOT NULL AND k.retry_at>now(),false),
+        GREATEST(0,extract(epoch FROM now()-COALESCE(k.created_at,p.updated_at)))::bigint,
+        EXISTS(SELECT FROM payments.outbox o WHERE o.aggregate_id=p.id AND o.application_id=p.application_id
+            AND o.shop_id=p.shop_id AND o.processed_at IS NULL)
+        FROM payments.payments p
+        LEFT JOIN LATERAL (
+            SELECT operation_id,operation,response_status,lease_id,retry_at,created_at FROM payments.idempotency_keys
+            WHERE payment_id=p.id AND application_id=p.application_id AND shop_id=p.shop_id
+              AND (response_status=0 OR operation_id=p.last_operation_id)
+            ORDER BY (response_status=0) DESC LIMIT 1
+        ) k ON true
+        WHERE p.application_id=$1 AND p.shop_id=$2 AND ($3='' OR p.provider_name=$3)
+          AND ($4=$6::uuid OR p.id=$4) AND p.id>$5
+        ORDER BY p.id LIMIT $7`, pair.ApplicationID, pair.ShopID, provider, id, after, uuid.Nil, pageSize+1)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (observation, error) {
+		var x observation
+		err := row.Scan(&x.PaymentID, &x.Provider, &x.LocalStatus, &x.AmountMinor, &x.Currency, &x.version,
+			&x.intent, &x.refundID, &x.OperationID, &x.kind, &x.code, &x.busy, &x.AgeSeconds, &x.PendingDelivery)
+		return x, err
+	})
+}
+
+func (s *Service) supportReport(ctx context.Context, pair scope.Pair, actor uuid.UUID, provider string, id, after uuid.UUID) (SupportReport, error) {
+	report := SupportReport{Cases: []SupportCase{}}
+	if !pair.Valid() || actor == uuid.Nil {
+		return report, errInvalidRequest
+	}
+	items, err := s.repo.supportPage(ctx, pair, provider, id, after)
+	if err != nil {
+		return report, err
+	}
+	if len(items) > pageSize {
+		items = items[:pageSize]
+		report.Next = items[len(items)-1].PaymentID
+	}
+	if err := pgx.BeginFunc(ctx, s.repo.db, func(tx pgx.Tx) error {
+		return appendSupportAudit(ctx, tx, pair, actor, id, "report", "listed")
+	}); err != nil {
+		return report, err
+	}
+	// Do not hold database connections while waiting for the provider.
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range items {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.inspect(checkCtx, &items[i])
+		}()
+	}
+	wg.Wait()
+	report.Scanned = len(items)
+	for _, x := range items {
+		if x.Finding != "matched" || x.PendingDelivery || id != uuid.Nil {
+			report.Cases = append(report.Cases, x.SupportCase)
+		}
+	}
+	return report, nil
+}
+
+func (s *Service) inspect(ctx context.Context, x *observation) {
+	x.Finding = s.compareProvider(ctx, x)
+	switch x.Finding {
+	case "mismatch", "unknown", "unavailable":
+		s.metrics.RecordDiscrepancy(x.Finding)
+	}
+}
+
+// An unresolved authorization with no recorded Stripe ID must be escalated.
+// Never infer success from matching amounts or use a caller-supplied reference.
+func (s *Service) compareProvider(ctx context.Context, x *observation) string {
+	if x.busy {
+		return "busy"
+	}
+	if x.Provider != ProviderStripe || x.intent == "" {
+		return "unknown"
+	}
+	provider, ok := s.registry.ByName(x.Provider)
+	if !ok {
+		return "unavailable"
+	}
+	stripe, ok := provider.(*StripeProvider)
+	if !ok {
+		return "unavailable"
+	}
+	isRefund := x.kind == refund || x.LocalStatus == PaymentStatusRefunded || x.LocalStatus == PaymentStatusRefundPending
+	x.ProviderReference = x.intent
+	path := "/v1/payment_intents/"
+	if isRefund {
+		// An ID left by a previous failed refund cannot prove a subsequent
+		// refund whose initial response was lost.
+		if x.refundID == "" || x.code == 0 {
+			return "unknown"
+		}
+		path = "/v1/refunds/"
+		x.ProviderReference = x.refundID
+	}
+	obj, err := stripe.request(ctx, path+url.PathEscape(x.ProviderReference), nil, uuid.Nil, nil)
+	if err != nil {
+		return "unavailable"
+	}
+	if obj.ID != x.ProviderReference {
+		return "mismatch"
+	}
+	x.ObservedAmount = obj.Amount
+	if currency := strings.ToUpper(obj.Currency); currencyCode.MatchString(currency) {
+		x.ObservedCurrency = currency
+	}
+	if !obj.matches(x.intent, x.AmountMinor, x.Currency, isRefund) {
+		return "mismatch"
+	}
+	var result *ProviderResult
+	if isRefund {
+		result, err = obj.refundResult()
+		if errors.Is(err, ErrPaymentRefundFailed) {
+			result = &ProviderResult{Status: PaymentStatusCaptured}
+			x.declined = true
+			err = nil
+		}
+	} else {
+		result, err = obj.intentResult()
+	}
+	if err != nil {
+		return "unknown"
+	}
+	x.ObservedStatus = obj.Status
+	if result.Status == x.LocalStatus {
+		if x.code == 0 {
+			return "unknown"
+		}
+		return "matched"
+	}
+	if pending(result.Status) || (x.code != 0 && x.code != 202) {
+		return "mismatch"
+	}
+	if result.Status == PaymentStatusVoided && x.kind != void {
+		result.Status = PaymentStatusFailed
+	}
+	if _, _, _, err := outcome(x.kind, result.Status, x.declined); err != nil {
+		return "mismatch"
+	}
+	x.result = result
+	return "mismatch"
+}
+
+func (s *Service) supportReconcile(ctx context.Context, pair scope.Pair, actor, id uuid.UUID) (SupportCase, error) {
+	if !pair.Valid() || actor == uuid.Nil || id == uuid.Nil {
+		return SupportCase{}, errInvalidRequest
+	}
+	items, err := s.repo.supportPage(ctx, pair, "", id, uuid.Nil)
+	if err != nil {
+		return SupportCase{}, err
+	}
+	x := observation{SupportCase: SupportCase{PaymentID: id, Finding: "not_found"}}
+	if len(items) == 1 {
+		x = items[0]
+		s.inspect(ctx, &x)
+	}
+	err = pgx.BeginFunc(ctx, s.repo.db, func(tx pgx.Tx) error {
+		if x.result != nil {
+			if err := x.restore(ctx, tx, pair); err != nil {
+				return err
+			}
+		}
+		return appendSupportAudit(ctx, tx, pair, actor, id, "reconcile", x.Finding)
+	})
+	if err != nil {
+		return SupportCase{}, err
+	}
+	if x.Finding == "not_found" {
+		return SupportCase{}, ErrPaymentNotFound
+	}
+	return x.SupportCase, nil
+}
+
+func (x *observation) restore(ctx context.Context, tx pgx.Tx, pair scope.Pair) error {
+	// Same lock order as a normal command. A lease acquired while the GET was
+	// in flight, a changed attempt or a newer outcome invalidates this read.
+	var code int
+	var busy bool
+	err := tx.QueryRow(ctx, `SELECT response_status,COALESCE(lease_id IS NOT NULL AND retry_at>now(),false)
+        FROM payments.idempotency_keys WHERE application_id=$1 AND shop_id=$2 AND payment_id=$3
+        AND operation_id=$4 AND operation=$5 FOR UPDATE`, pair.ApplicationID, pair.ShopID, x.PaymentID, x.OperationID, x.kind).Scan(&code, &busy)
+	if err != nil {
+		return err
+	}
+	x.Finding = "busy"
+	if code != x.code || busy {
+		return nil
+	}
+	p, err := lockPayment(ctx, tx, x.PaymentID, pair)
+	if err != nil {
+		return err
+	}
+	if p.Version != x.version || p.Status != x.LocalStatus || p.AmountCents != x.AmountMinor || p.Currency != x.Currency ||
+		p.TransactionID != x.intent || p.RefundID != x.refundID || p.ProviderName != x.Provider {
+		return nil
+	}
+	if code == 202 {
+		if p.LastOperationID != x.OperationID {
+			return nil
+		}
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM payments.idempotency_keys WHERE payment_id=$1 AND response_status=0)`, p.ID).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			return nil
+		}
+	} else if code != 0 || !allowed(x.kind, p.Status) {
+		return nil
+	}
+	op := operation{Pair: pair, ID: x.OperationID, Kind: x.kind, PaymentID: p.ID}
+	if err := finishV2(ctx, tx, p, &op, x.result, x.declined); err != nil {
+		return err
+	}
+	x.LocalStatus = x.result.Status
+	x.Finding = "reconciled"
+	x.PendingDelivery = true
+	return nil
+}

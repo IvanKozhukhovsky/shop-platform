@@ -1,0 +1,73 @@
+groups:
+  - name: payments
+    rules:
+      # Replicas observe the same database. Do not add their queue ages.
+      - alert: PaymentOperationUnresolved
+        expr: |
+          max(payments_oldest_unfinished_operation_seconds{job="payments-service",state="unresolved"}) > 300
+          and max(payments_oldest_unfinished_operation_seconds{job="payments-service",state="unresolved"}) < 82800
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Payment POST unresolved for over 5 minutes. Check the provider before retrying."
+
+      - alert: PaymentOperationRequiresReview
+        expr: max(payments_oldest_unfinished_operation_seconds{job="payments-service",state="unresolved"}) >= 82800
+        labels:
+          severity: critical
+        annotations:
+          summary: "Unresolved payment reached the 23-hour replay cutoff. Reconcile manually."
+
+      - alert: PaymentOperationPending
+        expr: max(payments_oldest_unfinished_operation_seconds{job="payments-service",state="pending"}) > 1800
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Active payment still pending after 30 minutes. Check webhooks and provider polling."
+
+      - alert: PaymentOutboxDelayed
+        expr: max(payments_oldest_unpublished_event_seconds{job="payments-service"}) > 120
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Payment outbox event unpublished for over 2 minutes. Check the publisher and Kafka."
+
+      - alert: PaymentBacklogMetricsStale
+        expr: time() - min(payments_reconciliation_metrics_last_success_timestamp_seconds{job="payments-service"}) > 120
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Payment backlog snapshot is stale. Check PostgreSQL and the reconciliation worker."
+
+      - alert: PaymentWebhookSignatureErrors
+        expr: sum(increase(payments_webhook_signature_errors_total{job="payments-service"}[5m])) >= 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated payment webhook signature failures. Check clock drift and endpoint configuration."
+
+      - alert: PaymentReconciliationDiscrepancy
+        expr: sum by (reason) (increase(payments_reconciliation_discrepancies_total{job="payments-service"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Payment reconciliation reported {{ $labels.reason }}. Inspect the scoped support report."
+
+      # Only scrape jobs identify consumers. Never put a scoped topic, key or group ID in alerts.
+      - alert: KafkaDLQMessage
+        expr: sum by (job) (increase(kafka_dlq_messages_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka message quarantined by {{ $labels.job }}. Inspect the consumer before redelivery."
+
+      - alert: KafkaDLQDeliveryFailed
+        expr: sum by (job) (increase(kafka_dlq_delivery_errors_total[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kafka DLQ write failed for {{ $labels.job }}. Check broker availability and permissions."

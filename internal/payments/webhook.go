@@ -56,7 +56,12 @@ func validSignature(secret, header string, raw []byte, now time.Time) bool {
 
 func (h *Handler) stripeWebhook(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err != nil || !validSignature(h.webhookSecret, r.Header.Get("Stripe-Signature"), raw, time.Now()) {
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if !validSignature(h.webhookSecret, r.Header.Get("Stripe-Signature"), raw, time.Now()) {
+		h.service.metrics.signatureErrors.Inc()
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -117,6 +122,7 @@ func (s *Service) applyStripe(ctx context.Context, obj *stripeObject, isRefund b
 			return nil
 		}
 		if !obj.matches(p.TransactionID, p.AmountCents, p.Currency, isRefund) {
+			s.metrics.RecordDiscrepancy("mismatch")
 			return errInvalidRequest
 		}
 		var res *ProviderResult

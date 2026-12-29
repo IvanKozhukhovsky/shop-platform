@@ -12,9 +12,10 @@ import (
 )
 
 // Reconcile replays interrupted POSTs under their original PSP key and checks
-// delayed completions even if a webhook never arrives. The two jobs use
-// separate tickers so an unavailable provider cannot starve the other queue.
+// delayed completions even if a webhook never arrives. The jobs use separate
+// tickers so a slow provider cannot block backlog monitoring.
 func (s *Service) Reconcile(ctx context.Context) {
+	go s.periodic(ctx, 30*time.Second, s.collectBacklogMetrics)
 	go s.periodic(ctx, 10*time.Second, s.resumeOperations)
 	s.periodic(ctx, 30*time.Second, s.checkPending)
 }

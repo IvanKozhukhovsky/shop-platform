@@ -8,11 +8,26 @@ import (
 	"time"
 
 	"github.com/IBM/sarama"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
+)
+
+// Topic and group names can include tenant IDs. Use only the scrape job to
+// identify the consumer, and count a DLQ publication only after the broker ACK.
+var (
+	dlqMessages = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kafka_dlq_messages_total",
+		Help: "Messages successfully published to a Kafka dead-letter queue.",
+	})
+	dlqErrors = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "kafka_dlq_delivery_errors_total",
+		Help: "Failed attempts to publish a message to a Kafka dead-letter queue.",
+	})
 )
 
 // ConsumerGroupHandler handles Kafka consumer group messages
@@ -126,14 +141,17 @@ func (h *ConsumerGroupHandler) process(ctx context.Context, event *Event) error 
 
 func (h *ConsumerGroupHandler) quarantine(session sarama.ConsumerGroupSession, message *sarama.ConsumerMessage) error {
 	if h.deadLetter == nil {
+		dlqErrors.Inc()
 		return fmt.Errorf("no dead-letter producer for %s", message.Topic)
 	}
 	for session.Context().Err() == nil {
 		if err := h.deadLetter(message); err == nil {
+			dlqMessages.Inc()
 			h.logger.Error("quarantined kafka message", zap.String("topic", message.Topic), zap.Int64("offset", message.Offset))
 			session.MarkMessage(message, "quarantined")
 			return nil
 		} else {
+			dlqErrors.Inc()
 			h.logger.Error("dead-letter delivery failed", zap.Error(err))
 		}
 		select {

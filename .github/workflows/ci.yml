@@ -38,6 +38,16 @@ jobs:
           version: v2.11
           args: ./...
 
+      - name: Verify Prometheus configuration and payment alerts
+        run: |
+          promtool() {
+            docker run --rm --entrypoint /bin/promtool \
+              -v "$PWD/deploy/compose/prometheus:/etc/prometheus:ro" \
+              -w /etc/prometheus prom/prometheus:v2.48.0 "$@"
+          }
+          promtool check config prometheus.yml
+          promtool test rules payments.test.yml
+
   build:
     name: Build
     runs-on: ubuntu-latest

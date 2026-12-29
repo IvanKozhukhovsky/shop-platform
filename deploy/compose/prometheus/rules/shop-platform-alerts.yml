@@ -39,13 +39,14 @@ groups:
           description: "p99 request duration is {{ $value }}s over 10m."
 
       - alert: KafkaConsumerGroupLagHigh
-        expr: kafka_consumergroup_lag > 10000
+        # Scoped topic and group names may contain application and shop IDs.
+        expr: max by (job) (kafka_consumergroup_lag) > 10000
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "Kafka consumer lag high ({{ $labels.consumergroup }} / {{ $labels.topic }})"
-          description: "Lag is {{ $value }} messages (threshold 10000)."
+          summary: "Kafka consumer lag high"
+          description: "Maximum partition lag is {{ $value }} messages (threshold 10000)."
 
       - alert: PrometheusTargetDown
         expr: up == 0

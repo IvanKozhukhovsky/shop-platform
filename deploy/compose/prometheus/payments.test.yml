@@ -1,0 +1,151 @@
+rule_files:
+  - rules/payments.yml
+  - rules/shop-platform-alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'payments_oldest_unfinished_operation_seconds{job="payments-service",state="unresolved",instance="a"}'
+        values: '300 301x4 82800 0'
+      - series: 'payments_oldest_unfinished_operation_seconds{job="payments-service",state="unresolved",instance="b"}'
+        values: '300 301x4 82800 0'
+      - series: 'payments_oldest_unfinished_operation_seconds{job="payments-service",state="pending"}'
+        values: '1800 1801x4 0x1'
+      - series: 'payments_oldest_unpublished_event_seconds{job="payments-service"}'
+        values: '120 121x4 0x1'
+      - series: 'payments_reconciliation_metrics_last_success_timestamp_seconds{job="payments-service"}'
+        values: '0x13 210'
+    alert_rule_test:
+      - alertname: PaymentOperationUnresolved
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: PaymentOperationUnresolved
+        eval_time: 1m15s
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Payment POST unresolved for over 5 minutes. Check the provider before retrying."
+      - alertname: PaymentOperationUnresolved
+        eval_time: 1m30s
+        exp_alerts: []
+      - alertname: PaymentOperationRequiresReview
+        eval_time: 1m30s
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Unresolved payment reached the 23-hour replay cutoff. Reconcile manually."
+      - alertname: PaymentOperationRequiresReview
+        eval_time: 1m45s
+        exp_alerts: []
+      - alertname: PaymentOperationPending
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: PaymentOperationPending
+        eval_time: 1m15s
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Active payment still pending after 30 minutes. Check webhooks and provider polling."
+      - alertname: PaymentOperationPending
+        eval_time: 1m30s
+        exp_alerts: []
+      - alertname: PaymentOutboxDelayed
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: PaymentOutboxDelayed
+        eval_time: 1m15s
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Payment outbox event unpublished for over 2 minutes. Check the publisher and Kafka."
+      - alertname: PaymentOutboxDelayed
+        eval_time: 1m30s
+        exp_alerts: []
+      - alertname: PaymentBacklogMetricsStale
+        eval_time: 3m
+        exp_alerts: []
+      - alertname: PaymentBacklogMetricsStale
+        eval_time: 3m15s
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Payment backlog snapshot is stale. Check PostgreSQL and the reconciliation worker."
+      - alertname: PaymentBacklogMetricsStale
+        eval_time: 3m30s
+        exp_alerts: []
+
+  - interval: 15s
+    input_series:
+      - series: 'payments_webhook_signature_errors_total{job="payments-service",instance="a"}'
+        values: '0x19 3x21'
+      - series: 'payments_webhook_signature_errors_total{job="payments-service",instance="b"}'
+        values: '0x19 1 2x20'
+      - series: 'payments_reconciliation_discrepancies_total{job="payments-service",reason="mismatch"}'
+        values: '0x19 1x21'
+      - series: 'kafka_dlq_messages_total{job="orders-service",instance="a"}'
+        values: '0x19 1x21'
+      - series: 'kafka_dlq_delivery_errors_total{job="orders-service",instance="b"}'
+        values: '0x19 1x21'
+      - series: 'kafka_consumergroup_lag{job="kafka-exporter",topic="payments.events.v2.application.shop",consumergroup="scoped",partition="0"}'
+        values: '11000x41'
+    alert_rule_test:
+      - alertname: PaymentWebhookSignatureErrors
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: PaymentWebhookSignatureErrors
+        eval_time: 5m15s
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Repeated payment webhook signature failures. Check clock drift and endpoint configuration."
+      - alertname: PaymentWebhookSignatureErrors
+        eval_time: 10m15s
+        exp_alerts: []
+      - alertname: PaymentReconciliationDiscrepancy
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              reason: mismatch
+            exp_annotations:
+              summary: "Payment reconciliation reported mismatch. Inspect the scoped support report."
+      - alertname: PaymentReconciliationDiscrepancy
+        eval_time: 10m15s
+        exp_alerts: []
+      - alertname: KafkaDLQMessage
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: orders-service
+            exp_annotations:
+              summary: "Kafka message quarantined by orders-service. Inspect the consumer before redelivery."
+      - alertname: KafkaDLQMessage
+        eval_time: 10m15s
+        exp_alerts: []
+      - alertname: KafkaDLQDeliveryFailed
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: orders-service
+            exp_annotations:
+              summary: "Kafka DLQ write failed for orders-service. Check broker availability and permissions."
+      - alertname: KafkaDLQDeliveryFailed
+        eval_time: 10m15s
+        exp_alerts: []
+      - alertname: KafkaConsumerGroupLagHigh
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: kafka-exporter
+            exp_annotations:
+              summary: "Kafka consumer lag high"
+              description: "Maximum partition lag is 11000 messages (threshold 10000)."
