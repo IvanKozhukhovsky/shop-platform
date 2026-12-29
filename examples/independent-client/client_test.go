@@ -135,6 +135,10 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.order.Status = "captured"
 		case "refund":
 			f.refunds++
+			if f.order.RefundedAmountMinor != 0 {
+				f.order.RefundAmountMinor = f.order.AmountMinor - f.order.RefundedAmountMinor
+				f.order.RefundedAmountMinor = f.order.AmountMinor
+			}
 			f.order.Status = "refunded"
 		default:
 			f.t.Error("unexpected operation")
@@ -234,6 +238,38 @@ func TestRecoverCard(t *testing.T) {
 			}
 			f.privateJournal()
 		})
+	}
+}
+
+func TestReadMerchantRefundAndReturnBalance(t *testing.T) {
+	ctx := t.Context()
+	f := setup(t, "")
+	c := f.open()
+	if _, err := c.Create(ctx, Checkout{ExternalOrderID: orderID, Key: key, MethodID: "card", AmountMinor: 2500, Currency: "EUR", InstrumentToken: instrument}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Capture(ctx, orderID); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.order.Operation, f.order.OperationID = refund, uuid.New()
+	f.order.PaymentVersion++
+	f.order.RefundedAmountMinor, f.order.RefundAmountMinor = 1000, 1000
+	f.mu.Unlock()
+	if o, err := c.Get(ctx, orderID); err != nil || o.Status != "captured" || o.RefundedAmountMinor != 1000 {
+		t.Fatal("missing partial refund", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c = f.open()
+	for range 2 {
+		if o, err := c.Refund(ctx, orderID); err != nil || o.Status != "refunded" || o.RefundAmountMinor != 1500 || o.RefundedAmountMinor != 2500 {
+			t.Fatal("incorrect balance", err)
+		}
+	}
+	if f.refunds != 1 {
+		t.Fatal("repeated final refund")
 	}
 }
 

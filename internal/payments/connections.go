@@ -73,13 +73,14 @@ func (c capability) accepts(currency string, amount int) bool {
 
 type connectionInfo struct {
 	scope.Pair
-	ID           uuid.UUID    `json:"connection_id"`
-	Provider     ProviderName `json:"provider"`
-	Account      string       `json:"account_id"`
-	Mode         string       `json:"mode"`
-	Enabled      bool         `json:"enabled"`
-	Capabilities []capability `json:"capabilities"`
-	Adopt        bool         `json:"adopt_existing,omitempty"`
+	ID             uuid.UUID    `json:"connection_id"`
+	Provider       ProviderName `json:"provider"`
+	Account        string       `json:"account_id"`
+	Mode           string       `json:"mode"`
+	Enabled        bool         `json:"enabled"`
+	Capabilities   []capability `json:"capabilities"`
+	Adopt          bool         `json:"adopt_existing,omitempty"`
+	PartialRefunds bool         `json:"partial_refunds,omitempty"`
 }
 
 type connectionConfig struct {
@@ -186,7 +187,7 @@ func (m *manifest) validate(pairs []scope.Pair) error {
 		}
 		accounts[k], seen[c.ID] = true, true
 		if c.Provider == ProviderQRSimulator {
-			if c.Mode != "test" || c.Adopt || !qrsim.LocalURL(c.SimulatorURL, "") {
+			if c.PartialRefunds || c.Mode != "test" || c.Adopt || !qrsim.LocalURL(c.SimulatorURL, "") {
 				return errConnection
 			}
 		} else if c.SimulatorURL != "" {

@@ -149,6 +149,12 @@ func (s *Service) run(ctx context.Context, op *operation) (err error) {
 	case capture:
 		result, err = prov.Capture(ctx, input)
 	case refund:
+		if op.Valid() {
+			if op.refundAmount <= 0 {
+				return errInvalidRequest
+			}
+			input.AmountCents, input.explicitRefundAmount = op.refundAmount, op.explicitRefund
+		}
 		result, err = prov.Refund(ctx, input)
 	case void:
 		result, err = prov.Void(ctx, input)
@@ -157,7 +163,9 @@ func (s *Service) run(ctx context.Context, op *operation) (err error) {
 	}
 	declined := errors.Is(err, ErrPaymentAuthorizationFailed) || errors.Is(err, ErrPaymentCaptureFailed) || errors.Is(err, ErrPaymentRefundFailed)
 	if declined {
-		result = &ProviderResult{Status: PaymentStatusFailed}
+		if result == nil || op.Kind != refund {
+			result = &ProviderResult{Status: PaymentStatusFailed}
+		}
 		if op.Kind == refund {
 			result.Status = PaymentStatusCaptured
 		}

@@ -31,21 +31,23 @@ type Checkout struct {
 // Order stores a projection of the public data object. NextAction is a
 // short-lived HTTP-only result. Lookup and Kafka never return a challenge.
 type Order struct {
-	ApplicationID   uuid.UUID   `json:"application_id"`
-	ShopID          uuid.UUID   `json:"shop_id"`
-	ExternalOrderID string      `json:"external_order_id"`
-	PaymentID       uuid.UUID   `json:"payment_id"`
-	PaymentVersion  int64       `json:"payment_version"`
-	OperationID     uuid.UUID   `json:"operation_id"`
-	Operation       string      `json:"operation"`
-	OperationStatus string      `json:"operation_status"`
-	Status          string      `json:"status"`
-	MethodID        string      `json:"method_id"`
-	CaptureMode     string      `json:"capture_mode"`
-	AmountMinor     int         `json:"amount_minor"`
-	Currency        string      `json:"currency"`
-	Reason          string      `json:"reason,omitempty"`
-	NextAction      *NextAction `json:"-"`
+	ApplicationID       uuid.UUID   `json:"application_id"`
+	ShopID              uuid.UUID   `json:"shop_id"`
+	ExternalOrderID     string      `json:"external_order_id"`
+	PaymentID           uuid.UUID   `json:"payment_id"`
+	PaymentVersion      int64       `json:"payment_version"`
+	OperationID         uuid.UUID   `json:"operation_id"`
+	Operation           string      `json:"operation"`
+	OperationStatus     string      `json:"operation_status"`
+	Status              string      `json:"status"`
+	MethodID            string      `json:"method_id"`
+	CaptureMode         string      `json:"capture_mode"`
+	AmountMinor         int         `json:"amount_minor"`
+	Currency            string      `json:"currency"`
+	RefundAmountMinor   int         `json:"refund_amount_minor,omitempty"`
+	RefundedAmountMinor int         `json:"refunded_amount_minor,omitempty"`
+	Reason              string      `json:"reason,omitempty"`
+	NextAction          *NextAction `json:"-"`
 }
 
 type NextAction struct {
@@ -179,7 +181,10 @@ func (c *Client) command(ctx context.Context, id, op string) (Order, error) {
 	if e.Pending != "" {
 		return Order{}, ErrConflict
 	}
-	if op == e.Order.Operation {
+	// A confirmed partial refund observed via GET or Kafka still leaves
+	// a balance for this client's implicit refund command.
+	partial := op == refund && e.Order.Status == "captured" && e.Order.OperationStatus == "succeeded" && e.Order.RefundedAmountMinor > 0
+	if op == e.Order.Operation && !partial {
 		return e.Order, nil
 	}
 	switch op {
@@ -267,7 +272,13 @@ func (e *entry) apply(actual Order) error {
 	if e.Pending != "" && actual.Operation != e.Pending {
 		return ErrConflict
 	}
-	if e.Pending == "" && (previous.OperationStatus != "pending" || previous.OperationID != actual.OperationID || previous.Operation != actual.Operation) {
+	if actual.RefundedAmountMinor < previous.RefundedAmountMinor {
+		return ErrConflict
+	}
+	// Merchant-initiated refunds have their own operation IDs. They may
+	// follow a capture or settle a previously observed reservation.
+	merchantRefund := previous.Status == "captured" && actual.Operation == refund
+	if e.Pending == "" && !merchantRefund && (previous.OperationStatus != "pending" || previous.OperationID != actual.OperationID || previous.Operation != actual.Operation) {
 		return ErrConflict
 	}
 	e.Order = actual

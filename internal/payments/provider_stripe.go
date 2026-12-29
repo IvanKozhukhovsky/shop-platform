@@ -234,6 +234,11 @@ func (s *StripeProvider) Capture(ctx context.Context, in *ProviderCaptureInput) 
 
 func (s *StripeProvider) Refund(ctx context.Context, in *ProviderRefundInput) (*ProviderResult, error) {
 	form := url.Values{"payment_intent": {in.ProviderPaymentID}, "metadata[internal_payment_id]": {in.InternalPaymentID.String()}}
+	// Preserve the exact historical form on full refund replays.
+	if in.explicitRefundAmount {
+		form.Set("amount", strconv.Itoa(in.AmountCents))
+		form.Set("metadata[operation_id]", in.OperationID.String())
+	}
 	obj, err := s.request(ctx, "/v1/refunds", form, in.OperationID, ErrPaymentRefundFailed)
 	if err != nil {
 		return nil, err
@@ -241,7 +246,11 @@ func (s *StripeProvider) Refund(ctx context.Context, in *ProviderRefundInput) (*
 	if !obj.matches(in.ProviderPaymentID, in.AmountCents, in.Currency, true) {
 		return nil, errStripeMismatch
 	}
-	return obj.refundResult()
+	result, err := obj.refundResult()
+	if errors.Is(err, ErrPaymentRefundFailed) {
+		return &ProviderResult{RefundID: obj.ID, Status: PaymentStatusCaptured}, err
+	}
+	return result, err
 }
 
 func (s *StripeProvider) Void(ctx context.Context, in *ProviderVoidInput) (*ProviderResult, error) {

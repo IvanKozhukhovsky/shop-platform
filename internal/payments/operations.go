@@ -41,6 +41,9 @@ type operation struct {
 	Code                 int
 	Response             PaymentResponse
 	explicitMethod       bool
+	requested            *refundRequest
+	refundAmount         int
+	explicitRefund       bool
 }
 
 type stateConflict struct{ Status PaymentStatus }
@@ -163,6 +166,11 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 		if !allowed(op.Kind, p.Status) || (op.Kind == capture && p.CaptureMode != "manual") {
 			return &stateConflict{p.Status}
 		}
+		if op.Valid() && op.Kind == refund {
+			if err := s.reserveRefund(ctx, tx, p, op, fresh); err != nil {
+				return err
+			}
+		}
 		op.Payment = p
 		op.Lease = uuid.New()
 		_, err = tx.Exec(ctx, `UPDATE payments.idempotency_keys SET lease_id=$2,retry_at=now()+interval '45 seconds' WHERE operation_id=$1`, op.ID, op.Lease)
@@ -198,6 +206,9 @@ func (s *Service) complete(ctx context.Context, op *operation, result *ProviderR
 		}
 		if op.Kind == refund {
 			p.RefundKeyHash = idempotency.HashKey(op.Key)
+			if p.Valid() {
+				p.RefundID = ""
+			}
 		}
 		if result.ProviderPaymentID != "" {
 			p.TransactionID = result.ProviderPaymentID

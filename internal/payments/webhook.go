@@ -230,7 +230,15 @@ func (s *Service) applyStripeFor(ctx context.Context, c *connection, obj *stripe
 		} else if p.Status != PaymentStatusProcessing && p.Status != PaymentStatusRequiresAction && p.Status != PaymentStatusAuthorized {
 			return nil
 		}
-		if !obj.matches(p.TransactionID, p.AmountCents, p.Currency, isRefund) {
+		amount := p.AmountCents
+		if isRefund && p.Valid() {
+			if err := tx.QueryRow(ctx, `SELECT amount_minor FROM payments.refunds
+                WHERE payment_id=$1 AND operation_id=$2 AND provider_ref=$3 AND state='pending'`,
+				p.ID, p.LastOperationID, obj.ID).Scan(&amount); err != nil {
+				return err
+			}
+		}
+		if !obj.matches(p.TransactionID, amount, p.Currency, isRefund) {
 			s.metrics.RecordDiscrepancy("mismatch")
 			return errInvalidRequest
 		}

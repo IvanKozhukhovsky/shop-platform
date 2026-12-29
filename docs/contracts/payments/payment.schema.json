@@ -33,12 +33,22 @@
       "enum": ["requires_action", "processing", "authorized", "captured", "failed", "voided", "refund_pending", "refunded"]
     },
     "amount_minor": { "$ref": "#/$defs/amount" },
+    "refund_amount_minor": { "$ref": "#/$defs/amount" },
+    "refunded_amount_minor": { "$ref": "#/$defs/amount" },
     "currency": { "$ref": "#/$defs/currency" },
     "method_id": { "$ref": "#/$defs/method" },
     "capture_mode": { "$ref": "#/$defs/mode" },
     "reason": { "enum": ["provider_declined", "expired", "customer_cancelled"] }
   },
   "allOf": [
+    {
+      "if": { "anyOf": [{"required":["refund_amount_minor"]}, {"required":["refunded_amount_minor"]}] },
+      "then": { "required":["refund_amount_minor"], "properties": { "operation": { "const": "refund" } } }
+    },
+    {
+      "if": { "required":["refund_amount_minor"], "properties": { "operation_status": {"const":"succeeded"} } },
+      "then": { "required":["refunded_amount_minor"] }
+    },
     {
       "if": { "properties": { "operation": { "const": "capture" } } },
       "then": { "properties": { "capture_mode": { "const": "manual" } } }
@@ -90,6 +100,10 @@
       "operation": { "const": "refund" }, "operation_status": { "const": "pending" },
       "status": { "const": "refund_pending" }
     } },
+    { "properties": {
+      "operation": { "const": "refund" }, "operation_status": { "const": "succeeded" },
+      "status": { "const": "captured" }
+    }, "required": ["refund_amount_minor", "refunded_amount_minor"] },
     { "properties": {
       "operation": { "const": "refund" }, "operation_status": { "const": "succeeded" },
       "status": { "const": "refunded" }

@@ -66,7 +66,7 @@ func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
 	switch event.EventType {
 	case "order.created":
 		status = "pending"
-	case "order.confirmed":
+	case "order.confirmed", "order.partially_refunded", "order.refunded":
 		status = "confirmed"
 	case "order.failed":
 		status = "failed"
@@ -101,6 +101,9 @@ func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
 		data.Currency = "USD" // legacy order events
 	}
 
+	if !data.validRefund(pair.Valid(), event.EventType) {
+		return fmt.Errorf("invalid order refund snapshot")
+	}
 	changed, salesChanged, err := s.repo.applyOrderEvent(scope.WithContext(ctx, pair), event, status, data)
 	if err != nil {
 		s.logger.Error("failed to apply order event", zap.Error(err), zap.String("event_id", event.EventID))
@@ -154,4 +157,34 @@ func (s *Service) GetOrdersByStatus(ctx context.Context, currency string) (*Orde
 		Currency:       currency,
 		OrdersByStatus: orders,
 	}, nil
+}
+
+// Older order events can omit the entire financial snapshot. A refund must
+// always identify a scoped payment and the date of the original sale.
+func (d orderEvent) validRefund(scoped bool, kind string) bool {
+	if d.PaymentVersion < 0 || d.PaymentVersion > 0 && (!scoped || d.PaymentID == uuid.Nil) {
+		return false
+	}
+	if d.RefundedAmountMinor == 0 {
+		return kind != "order.partially_refunded" && kind != "order.refunded"
+	}
+	if d.RefundedAmountMinor < 0 || d.PaymentVersion == 0 || d.TotalCents == nil || d.RefundedAmountMinor > *d.TotalCents {
+		return false
+	}
+	if kind == "order.cancelled" {
+		return d.RefundedAmountMinor == *d.TotalCents
+	}
+	if d.ConfirmedAt.IsZero() {
+		return false
+	}
+	switch kind {
+	case "order.confirmed": // A missed capture can be recovered from a later refund.
+		return true
+	case "order.partially_refunded":
+		return d.RefundedAmountMinor < *d.TotalCents
+	case "order.refunded":
+		return d.RefundedAmountMinor == *d.TotalCents
+	default:
+		return false
+	}
 }
