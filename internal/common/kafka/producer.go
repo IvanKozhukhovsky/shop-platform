@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -21,6 +22,9 @@ type Producer struct {
 // NewProducer creates a new Kafka producer
 func NewProducer(brokers []string, logger *zap.Logger) (*Producer, error) {
 	config := sarama.NewConfig()
+	if err := configureTLS(config); err != nil {
+		return nil, err
+	}
 	config.Version = sarama.V2_8_0_0 // Use version compatible with Kafka 7.6.0 (broker auto-detects actual version)
 	config.Producer.Return.Successes = true
 	config.Producer.RequiredAcks = sarama.WaitForAll // Wait for all replicas
@@ -69,6 +73,9 @@ func (p *Producer) PublishEvent(ctx context.Context, topic string, event *Event)
 	eventBytes, err := event.ToJSON()
 	if err != nil {
 		return err
+	}
+	if !validPublication(topic, eventBytes, event) {
+		return errors.New("event does not match Kafka topic, key or schema")
 	}
 
 	// Inject trace context into headers

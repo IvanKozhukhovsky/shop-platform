@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 var (
@@ -31,7 +33,7 @@ func NewRepository(db *pgxpool.Pool, logger *zap.Logger) *Repository {
 func (r *Repository) GetPendingOutboxEvents(ctx context.Context, limit int) ([]OutboxRecord, error) {
 	rows, err := r.db.Query(
 		ctx,
-		`SELECT id, event_id, aggregate_id, event_type, payload, created_at, processed_at
+		`SELECT id, event_id, aggregate_id, event_type, payload, created_at, processed_at, application_id, shop_id
 		 FROM payments.outbox o
          WHERE processed_at IS NULL AND NOT EXISTS (
              SELECT 1 FROM payments.outbox prev
@@ -50,7 +52,7 @@ func (r *Repository) GetPendingOutboxEvents(ctx context.Context, limit int) ([]O
 	var events []OutboxRecord
 	for rows.Next() {
 		var event OutboxRecord
-		err := rows.Scan(&event.ID, &event.EventID, &event.AggregateID, &event.EventType, &event.Payload, &event.CreatedAt, &event.ProcessedAt)
+		err := rows.Scan(&event.ID, &event.EventID, &event.AggregateID, &event.EventType, &event.Payload, &event.CreatedAt, &event.ProcessedAt, &event.ApplicationID, &event.ShopID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan outbox event: %w", err)
 		}
@@ -82,7 +84,7 @@ func (r *Repository) CleanupExpiredIdempotencyKeys(ctx context.Context) error {
 	_, err := r.db.Exec(
 		ctx,
 		`DELETE FROM payments.idempotency_keys
-		 WHERE response_status <> 0 AND expires_at < NOW()`,
+		 WHERE response_status <> 0 AND expires_at < NOW() AND application_id='00000000-0000-0000-0000-000000000000'`,
 	)
 
 	if err != nil {
@@ -94,12 +96,14 @@ func (r *Repository) CleanupExpiredIdempotencyKeys(ctx context.Context) error {
 
 const paymentColumns = `id, order_id, amount_cents, currency, status, provider_name,
     COALESCE(transaction_id,''),COALESCE(payment_method,''),COALESCE(refund_id,''),
-    COALESCE(refund_key_hash,''),created_at,updated_at`
+    COALESCE(refund_key_hash,''),created_at,updated_at,application_id,shop_id,
+    COALESCE(external_order_id,''), method_id,capture_mode,payment_version,
+    COALESCE(last_operation_id,'00000000-0000-0000-0000-000000000000')`
 
 func scanPayment(row pgx.Row) (*Payment, error) {
 	var p Payment
 	err := row.Scan(&p.ID, &p.OrderID, &p.AmountCents, &p.Currency, &p.Status, &p.ProviderName,
-		&p.TransactionID, &p.PaymentMethod, &p.RefundID, &p.RefundKeyHash, &p.CreatedAt, &p.UpdatedAt)
+		&p.TransactionID, &p.PaymentMethod, &p.RefundID, &p.RefundKeyHash, &p.CreatedAt, &p.UpdatedAt, &p.ApplicationID, &p.ShopID, &p.ExternalOrderID, &p.MethodID, &p.CaptureMode, &p.Version, &p.LastOperationID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrPaymentNotFound
 	}
@@ -110,13 +114,13 @@ func scanPayment(row pgx.Row) (*Payment, error) {
 }
 
 func (r *Repository) GetPaymentByID(ctx context.Context, id uuid.UUID) (*Payment, error) {
-	return scanPayment(r.db.QueryRow(ctx, `SELECT `+paymentColumns+` FROM payments.payments WHERE id=$1`, id))
+	return scanPayment(r.db.QueryRow(ctx, `SELECT `+paymentColumns+` FROM payments.payments WHERE id=$1 AND external_order_id IS NULL`, id))
 }
 
 func (r *Repository) GetPaymentByOrderID(ctx context.Context, id uuid.UUID) (*Payment, error) {
-	return scanPayment(r.db.QueryRow(ctx, `SELECT `+paymentColumns+` FROM payments.payments WHERE order_id=$1 ORDER BY created_at DESC LIMIT 1`, id))
+	return scanPayment(r.db.QueryRow(ctx, `SELECT `+paymentColumns+` FROM payments.payments WHERE order_id=$1 AND external_order_id IS NULL ORDER BY created_at DESC LIMIT 1`, id))
 }
 
-func lockPayment(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Payment, error) {
-	return scanPayment(tx.QueryRow(ctx, `SELECT `+paymentColumns+` FROM payments.payments WHERE id=$1 FOR UPDATE`, id))
+func lockPayment(ctx context.Context, tx pgx.Tx, id uuid.UUID, pair scope.Pair) (*Payment, error) {
+	return scanPayment(tx.QueryRow(ctx, `SELECT `+paymentColumns+` FROM payments.payments WHERE id=$1 AND application_id=$2 AND shop_id=$3 FOR UPDATE`, id, pair.ApplicationID, pair.ShopID))
 }

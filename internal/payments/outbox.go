@@ -123,6 +123,12 @@ func (w *OutboxWorker) processEvents() {
 
 // publishEvent publishes a single event to Kafka
 func (w *OutboxWorker) publishEvent(ctx context.Context, event OutboxRecord) error {
+	if event.Valid() {
+		return w.kafkaProducer.PublishEvent(ctx, event.Topic("payments.events"), &kafka.Event{
+			EventID: event.EventID.String(), EventType: event.EventType, AggregateID: event.AggregateID.String(),
+			OccurredAt: event.CreatedAt, Data: event.Payload, SchemaVersion: 2,
+		})
+	}
 	var payload struct {
 		TraceID string `json:"trace_id"`
 	}

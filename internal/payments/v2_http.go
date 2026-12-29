@@ -1,0 +1,164 @@
+package payments
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"shop-platform/internal/common/idempotency"
+	"shop-platform/internal/common/paymentv2"
+	"shop-platform/internal/common/scope"
+)
+
+var visibleKey = regexp.MustCompile(`^[!-~]{1,255}$`)
+
+// RegisterScopedRoutes replaces the legacy command routes. Only the signed PSP
+// webhook retains its original URL. A buyer JWT is not a service credential.
+func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
+	r.Post("/api/v1/payments/webhooks/stripe", h.stripeWebhook)
+	const base = scope.Prefix + "/payments"
+	r.Post(base, h.scoped(policy, "create"))
+	r.Get(base+"/{payment_id}", h.scoped(policy, "read"))
+	r.Post(base+"/{payment_id}/operations", h.scoped(policy, "operation"))
+}
+
+func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		pair, err := scope.Parse(r)
+		if err != nil {
+			h.v2Error(w, errInvalidRequest)
+			return
+		}
+		action := route
+		if action == "operation" {
+			var command struct {
+				Operation string `json:"operation"`
+			}
+			if !decodeV2(w, r, &command) || (command.Operation != capture && command.Operation != void && command.Operation != refund) {
+				h.v2Error(w, errInvalidRequest)
+				return
+			}
+			action = command.Operation
+		}
+		if code := policy.Check(r, pair, "payments."+action); code != 0 {
+			w.WriteHeader(code)
+			return
+		}
+		var id uuid.UUID
+		if route != "create" {
+			raw := chi.URLParam(r, "payment_id")
+			id, err = uuid.Parse(raw)
+			if err != nil || len(raw) != 36 || id == uuid.Nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+		}
+		if route == "read" {
+			state, err := h.service.repo.snapshot(r.Context(), pair, id)
+			if err != nil {
+				h.v2Error(w, err)
+				return
+			}
+			h.respond(w, http.StatusOK, state)
+			return
+		}
+		key := r.Header.Get("Idempotency-Key")
+		if len(r.Header.Values("Idempotency-Key")) != 1 || !visibleKey.MatchString(key) {
+			h.v2Error(w, errInvalidRequest)
+			return
+		}
+		op := &operation{Pair: pair, Kind: action, Key: key, PaymentID: id}
+		if route == "create" {
+			in := new(paymentv2.Create)
+			if !decodeV2(w, r, in) || !validCreate(in) {
+				h.v2Error(w, errInvalidRequest)
+				return
+			}
+			op.Kind, op.PaymentID, op.Create = authorize, in.PaymentID, in
+		}
+		if err := h.service.executeV2(r.Context(), op); err != nil {
+			h.v2Error(w, err)
+			return
+		}
+		h.respond(w, op.Code, op.V2)
+	}
+}
+
+func decodeV2(w http.ResponseWriter, r *http.Request, dst any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
+// Only the currently deployed manual card capability is advertised. Further
+// methods require a compatible provider, not an emulation through capture.
+func validCreate(c *paymentv2.Create) bool {
+	return c.PaymentID != uuid.Nil && strings.TrimSpace(c.ExternalOrderID) != "" &&
+		utf8.RuneCountInString(c.ExternalOrderID) <= 128 && !strings.ContainsRune(c.ExternalOrderID, 0) &&
+		c.AmountMinor > 0 && c.AmountMinor <= 9007199254740991 && currencyCode.MatchString(c.Currency) &&
+		c.MethodID == "card" && c.CaptureMode == "manual" &&
+		(c.InstrumentToken == "" || stripeMethod.MatchString(c.InstrumentToken))
+}
+
+func (s *Service) executeV2(ctx context.Context, op *operation) error {
+	// A foreign active lease must not affect either the status or the
+	// response time for a command targeting an inaccessible attempt.
+	if op.Kind != authorize {
+		var owned bool
+		if err := s.repo.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM payments.payments WHERE id=$1
+            AND application_id=$2 AND shop_id=$3)`, op.PaymentID, op.ApplicationID, op.ShopID).Scan(&owned); err != nil {
+			return err
+		}
+		if !owned {
+			return ErrPaymentNotFound
+		}
+	}
+	// Fingerprint the typed request, including command, target and instrument.
+	canonical, err := json.Marshal(struct {
+		Command string
+		ID      uuid.UUID
+		Create  *paymentv2.Create
+	}{op.Kind, op.PaymentID, op.Create})
+	if err != nil {
+		return err
+	}
+	op.Hash = idempotency.HashKey(string(canonical))
+	var req *AuthorizeRequest
+	if c := op.Create; c != nil {
+		orderID, err := uuid.Parse(c.ExternalOrderID)
+		if err != nil || orderID == uuid.Nil {
+			orderID = uuid.New()
+		}
+		req = &AuthorizeRequest{PaymentID: c.PaymentID, OrderID: orderID, AmountCents: c.AmountMinor,
+			Currency: c.Currency, PaymentMethod: c.InstrumentToken}
+	}
+	return s.perform(ctx, op, req)
+}
+
+func (h *Handler) v2Error(w http.ResponseWriter, err error) {
+	status, code := http.StatusServiceUnavailable, "outcome_unknown"
+	var conflict *stateConflict
+	switch {
+	case errors.Is(err, ErrPaymentNotFound):
+		w.WriteHeader(http.StatusNotFound)
+		return
+	case errors.Is(err, errInvalidRequest), errors.Is(err, ErrPaymentMethodRequired):
+		status, code = http.StatusBadRequest, "invalid_request"
+	case errors.Is(err, errKeyExpired):
+		status, code = http.StatusConflict, "key_expired"
+	case errors.Is(err, errConflict):
+		status, code = http.StatusConflict, "key_conflict"
+	case errors.As(err, &conflict):
+		status, code = http.StatusConflict, "invalid_state"
+	}
+	h.respond(w, status, map[string]string{"code": code})
+}

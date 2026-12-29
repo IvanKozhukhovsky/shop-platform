@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,24 +20,6 @@ type ConsumerGroupHandler struct {
 	deadLetter   func(*sarama.ConsumerMessage) error
 	eventHandler func(ctx context.Context, event *Event) error
 	logger       *zap.Logger
-}
-
-// Route by the broker's topic, not by an untrusted field in the payload.
-// A publisher of inventory updates must not be able to confirm a payment.
-func validEnvelope(topic string, event *Event) bool {
-	var prefix string
-	switch topic {
-	case "orders.events":
-		prefix = "order."
-	case "inventory.events":
-		prefix = "inventory."
-	case "payments.events":
-		prefix = "payment."
-	default:
-		return true
-	}
-	return event.SchemaVersion == 1 && event.EventID != "" && event.AggregateID != "" &&
-		!event.OccurredAt.IsZero() && strings.HasPrefix(event.EventType, prefix)
 }
 
 // NewConsumerGroupHandler creates a new consumer group handler
@@ -69,10 +50,9 @@ func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 				return nil
 			}
 
-			var event Event
-			if err := json.Unmarshal(message.Value, &event); err != nil || !validEnvelope(message.Topic, &event) {
+			event := Event{Topic: message.Topic}
+			if err := json.Unmarshal(message.Value, &event); err != nil || !validRecord(message.Topic, string(message.Key), message.Value, &event) {
 				h.logger.Error("invalid event or source topic",
-					zap.Error(err),
 					zap.String("topic", message.Topic),
 					zap.Int32("partition", message.Partition),
 					zap.Int64("offset", message.Offset),
@@ -177,6 +157,9 @@ type Consumer struct {
 // NewConsumer creates a new Kafka consumer
 func NewConsumer(brokers []string, groupID string, logger *zap.Logger) (*Consumer, error) {
 	config := sarama.NewConfig()
+	if err := configureTLS(config); err != nil {
+		return nil, err
+	}
 	config.Version = sarama.V2_8_0_0                                                                             // Use version compatible with Kafka 7.6.0 (broker auto-detects actual version)
 	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRange()} // Range strategy for better distribution
 	config.Consumer.Offsets.Initial = sarama.OffsetOldest                                                        // Include events produced before first startup
@@ -190,6 +173,7 @@ func NewConsumer(brokers []string, groupID string, logger *zap.Logger) (*Consume
 	}
 
 	producerConfig := sarama.NewConfig()
+	producerConfig.Net.TLS = config.Net.TLS
 	producerConfig.Version = config.Version
 	producerConfig.Producer.RequiredAcks = sarama.WaitForAll
 	producerConfig.Producer.Return.Successes = true

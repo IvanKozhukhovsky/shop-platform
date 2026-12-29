@@ -4,6 +4,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"shop-platform/internal/common/paymentv2"
+	"shop-platform/internal/common/scope"
 )
 
 // OrderStatus represents the status of an order
@@ -18,6 +21,8 @@ const (
 
 // Order represents an order entity
 type Order struct {
+	nextAction *paymentv2.NextAction
+	scope.Pair
 	ID         uuid.UUID
 	UserID     uuid.UUID
 	TotalCents int
@@ -30,6 +35,9 @@ type Order struct {
 
 // orderState is persisted under a row lock together with any resulting order event.
 type orderState struct {
+	paymentVersion      int64
+	operationID         uuid.UUID
+	operation           string
 	Status              OrderStatus
 	LatestPaymentID     uuid.UUID
 	PaymentStatus       string
@@ -77,19 +85,22 @@ type OrderItemRequest struct {
 
 // OrderResponse represents the response for order operations
 type OrderResponse struct {
-	ID                  uuid.UUID           `json:"id"`
-	UserID              uuid.UUID           `json:"user_id"`
-	Status              string              `json:"status"`
-	TotalCents          int                 `json:"total_cents"`
-	Currency            string              `json:"currency"`
-	PaymentStatus       string              `json:"payment_status,omitempty"`
-	CancellationPending bool                `json:"cancellation_pending"`
-	ClientSecret        string              `json:"client_secret,omitempty"`
-	NextActionURL       string              `json:"next_action_url,omitempty"`
-	LatestPaymentID     uuid.UUID           `json:"latest_payment_id,omitzero"`
-	Items               []OrderItemResponse `json:"items"`
-	CreatedAt           time.Time           `json:"created_at"`
-	UpdatedAt           time.Time           `json:"updated_at"`
+	NextAction          *paymentv2.NextAction `json:"next_action,omitempty"`
+	ApplicationID       uuid.UUID             `json:"application_id,omitzero"`
+	ShopID              uuid.UUID             `json:"shop_id,omitzero"`
+	ID                  uuid.UUID             `json:"id"`
+	UserID              uuid.UUID             `json:"user_id"`
+	Status              string                `json:"status"`
+	TotalCents          int                   `json:"total_cents"`
+	Currency            string                `json:"currency"`
+	PaymentStatus       string                `json:"payment_status,omitempty"`
+	CancellationPending bool                  `json:"cancellation_pending"`
+	ClientSecret        string                `json:"client_secret,omitempty"`
+	NextActionURL       string                `json:"next_action_url,omitempty"`
+	LatestPaymentID     uuid.UUID             `json:"latest_payment_id,omitzero"`
+	Items               []OrderItemResponse   `json:"items"`
+	CreatedAt           time.Time             `json:"created_at"`
+	UpdatedAt           time.Time             `json:"updated_at"`
 }
 
 // OrderItemResponse represents a single item in order response
@@ -116,6 +127,7 @@ func (o *Order) ToResponse() OrderResponse {
 	}
 
 	resp := OrderResponse{
+		ApplicationID: o.ApplicationID, ShopID: o.ShopID,
 		ID:                  o.ID,
 		UserID:              o.UserID,
 		Status:              string(o.Status),
@@ -130,6 +142,7 @@ func (o *Order) ToResponse() OrderResponse {
 	}
 	if o.Status == OrderStatusPending && !o.CancellationPending && o.PaymentStatus == "requires_action" {
 		resp.ClientSecret, resp.NextActionURL = o.clientSecret, o.nextActionURL
+		resp.NextAction = o.nextAction
 	}
 	return resp
 }

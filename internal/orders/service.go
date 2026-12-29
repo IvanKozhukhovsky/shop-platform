@@ -17,6 +17,7 @@ import (
 
 	"shop-platform/internal/common/idempotency"
 	"shop-platform/internal/common/kafka"
+	"shop-platform/internal/common/scope"
 )
 
 var (
@@ -96,7 +97,7 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 	}
 	now := time.Now()
 	order := &Order{
-		ID: uuid.New(), UserID: userID, Currency: s.currency, CreatedAt: now, UpdatedAt: now,
+		Pair: scope.FromContext(ctx), ID: uuid.New(), UserID: userID, Currency: s.currency, CreatedAt: now, UpdatedAt: now,
 		orderState: orderState{Status: OrderStatusPending, paymentMethod: req.PaymentMethod},
 	}
 	seen := make(map[uuid.UUID]bool, len(req.Items))
@@ -136,11 +137,22 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 }
 
 func (s *Service) GetOrder(ctx context.Context, orderID, userID uuid.UUID) (*Order, error) {
-	return s.repo.getOwnedOrder(ctx, orderID, userID)
+	o, err := s.repo.getOwnedOrder(ctx, orderID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ownerAction(ctx, o); err != nil {
+		return nil, ErrPaymentUnavailable
+	}
+	return o, nil
 }
 
 func (s *Service) update(ctx context.Context, id uuid.UUID, apply func(*Order) error) (*Order, error) {
-	order, previous, err := s.repo.transition(ctx, id, apply)
+	return s.updateWithReceipt(ctx, id, nil, apply)
+}
+
+func (s *Service) updateWithReceipt(ctx context.Context, id uuid.UUID, receipt *paymentReceipt, apply func(*Order) error) (*Order, error) {
+	order, previous, err := s.repo.transition(ctx, id, receipt, apply)
 	if err != nil {
 		return nil, err
 	}
@@ -186,6 +198,9 @@ func (s *Service) CancelOrder(ctx context.Context, orderID, userID uuid.UUID) er
 
 // HandleEvent validates the envelope and the active payment before any side effects.
 func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
+	if event.SchemaVersion == 2 {
+		return s.handlePaymentV2(ctx, event)
+	}
 	switch event.EventType {
 	case "inventory.reserved", "inventory.insufficient":
 		return s.handleInventory(ctx, event)
@@ -194,6 +209,10 @@ func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
 	default:
 		return nil
 	}
+	if !slices.Contains(s.repo.pairs, scope.Pair{}) || (event.Topic != "" && event.Topic != "payments.events") {
+		return nil
+	}
+	ctx = scope.WithContext(ctx, scope.Pair{})
 	var data paymentResult
 	if err := json.Unmarshal(event.Data, &data); err != nil {
 		return err
@@ -224,6 +243,7 @@ func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
 
 func (s *Service) handleInventory(ctx context.Context, event *kafka.Event) error {
 	var data struct {
+		scope.Pair
 		OrderID      uuid.UUID          `json:"order_id"`
 		Reservations []OrderItemRequest `json:"reservations"`
 		Items        []OrderItemRequest `json:"items"`
@@ -231,6 +251,10 @@ func (s *Service) handleInventory(ctx context.Context, event *kafka.Event) error
 	if err := json.Unmarshal(event.Data, &data); err != nil {
 		return err
 	}
+	if !slices.Contains(s.repo.pairs, data.Pair) || (event.Topic != "inventory.events" && (event.Topic != "" || data.Valid())) {
+		return nil
+	}
+	ctx = scope.WithContext(ctx, data.Pair)
 	if data.OrderID == uuid.Nil || event.AggregateID != data.OrderID.String() || event.SchemaVersion != 1 {
 		return nil
 	}

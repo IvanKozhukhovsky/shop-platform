@@ -218,9 +218,9 @@ func (r *Repository) reserveStock(ctx context.Context, source reservationSource,
 				if source != ordersReservation {
 					return ErrInsufficientStock
 				}
-				if err := enqueue(ctx, tx, orderID, "inventory.insufficient", traceID, map[string]any{
+				if err := enqueue(ctx, tx, orderID, "inventory.insufficient", traceID, req.eventData(map[string]any{
 					"order_id": orderID, "items": items, "reason": "insufficient_stock",
-				}); err != nil {
+				})); err != nil {
 					return err
 				}
 				return ErrInsufficientStock
@@ -249,9 +249,9 @@ func (r *Repository) reserveStock(ctx context.Context, source reservationSource,
 		if source != ordersReservation {
 			return nil
 		}
-		return enqueue(ctx, tx, orderID, "inventory.reserved", traceID, map[string]any{
+		return enqueue(ctx, tx, orderID, "inventory.reserved", traceID, req.eventData(map[string]any{
 			"order_id": orderID, "reservations": payload,
-		})
+		}))
 	})
 	if err != nil {
 		return nil, err

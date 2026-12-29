@@ -212,6 +212,7 @@ func (s *StripeProvider) request(ctx context.Context, path string, form url.Valu
 		}
 		method = http.MethodPost
 	}
+	//nolint:gosec // Operator-configured origin, fixed API paths and escaped provider IDs. Redirects are disabled.
 	req, err := http.NewRequestWithContext(ctx, method, s.apiBase+path, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err

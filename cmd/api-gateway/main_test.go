@@ -18,6 +18,7 @@ import (
 func testGateway(t *testing.T, token string, handler http.HandlerFunc) (http.Handler, string, string) {
 	t.Helper()
 	t.Setenv("ENV", "development")
+	t.Setenv("GATEWAY_ORDERS_ACCESS_FILE", "")
 	t.Setenv("ORDERS_SERVICE_TOKEN", token)
 	t.Setenv("REDIS_ADDR", "")
 	config := gateway.LoadConfig()

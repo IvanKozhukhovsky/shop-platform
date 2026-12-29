@@ -61,6 +61,8 @@ func newProxy(targetURL string, logger *zap.Logger, rewrite func(*httputil.Proxy
 		r.SetXForwarded()
 		req := r.Out
 		req.Header.Del("X-Service-Token")
+		req.Header.Del("X-Application-ID")
+		req.Header.Del("X-Shop-ID")
 		if rewrite != nil {
 			rewrite(r)
 		}

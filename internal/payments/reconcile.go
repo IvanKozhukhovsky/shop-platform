@@ -36,7 +36,7 @@ func (s *Service) periodic(ctx context.Context, interval time.Duration, job func
 
 func (s *Service) resumeOperations(ctx context.Context) error {
 	// Never recreate an unknown operation after Stripe's idempotency retention window.
-	rows, err := s.repo.db.Query(ctx, `SELECT key,operation,request_hash FROM payments.idempotency_keys
+	rows, err := s.repo.db.Query(ctx, `SELECT key,operation,request_hash,application_id,shop_id FROM payments.idempotency_keys
         WHERE response_status=0 AND retry_at<=now() AND created_at>now()-interval '23 hours'
         ORDER BY retry_at LIMIT 20`)
 	if err != nil {
@@ -44,7 +44,7 @@ func (s *Service) resumeOperations(ctx context.Context) error {
 	}
 	jobs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (operation, error) {
 		var op operation
-		err := row.Scan(&op.Key, &op.Kind, &op.Hash)
+		err := row.Scan(&op.Key, &op.Kind, &op.Hash, &op.ApplicationID, &op.ShopID)
 		return op, err
 	})
 	if err != nil {

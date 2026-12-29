@@ -24,6 +24,7 @@ import (
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/logger"
 	otelx "shop-platform/internal/common/otel"
+	"shop-platform/internal/common/scope"
 	"shop-platform/internal/payments"
 )
 
@@ -99,6 +100,16 @@ func main() {
 	}
 	log.Info("database connection established")
 
+	policy, err := scope.Load(os.Getenv("PAYMENTS_ACCESS_FILE"))
+	if err != nil {
+		log.Fatal("invalid payment access policy", zap.Error(err))
+	}
+	if policy != nil {
+		if err := kafka.RequireMTLS(); err != nil {
+			log.Fatal("invalid Kafka identity", zap.Error(err))
+		}
+	}
+
 	// Kafka producer
 	kafkaProducer, err := kafka.NewProducer(cfg.KafkaBrokers, log)
 	if err != nil {
@@ -126,7 +137,10 @@ func main() {
 	log.Info("payment provider configured", zap.String("provider", string(providerRegistry.DefaultName())))
 	service := payments.NewService(repo, log, metrics, cfg.IdempotencyTTL, providerRegistry)
 	token := strings.TrimSpace(os.Getenv("PAYMENTS_SERVICE_TOKEN"))
-	if token == "" {
+	if err := repo.ValidateScopes(rootCtx, policy); err != nil {
+		log.Fatal("payment scope validation failed", zap.Error(err))
+	}
+	if policy == nil && token == "" {
 		log.Fatal("PAYMENTS_SERVICE_TOKEN must be set")
 	}
 	signingSecret := strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_WEBHOOK_SECRET"))
@@ -212,7 +226,11 @@ func main() {
 	})
 
 	// Маршруты платежей
-	handler.RegisterRoutes(r)
+	if policy == nil {
+		handler.RegisterRoutes(r)
+	} else {
+		handler.RegisterScopedRoutes(r, policy)
+	}
 
 	// HTTP сервер
 	srv := &http.Server{

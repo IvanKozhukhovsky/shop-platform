@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -36,11 +37,8 @@ func NewJWTValidator(secretKey string, logger *zap.Logger) *JWTValidator {
 
 func (v *JWTValidator) ValidateToken(tokenString string) (*Claims, error) {
 	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, ErrInvalidToken
-		}
 		return v.secretKey, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
 
 	if err != nil {
 		if errors.Is(err, jwt.ErrTokenExpired) {
@@ -50,19 +48,21 @@ func (v *JWTValidator) ValidateToken(tokenString string) (*Claims, error) {
 	}
 
 	claims, ok := token.Claims.(*Claims)
-	if !ok || !token.Valid || claims.UserID == uuid.Nil {
+	if !ok || !token.Valid || claims.UserID == uuid.Nil || claims.Role == "" {
 		return nil, ErrInvalidToken
 	}
 
 	return claims, nil
 }
 
-// JWTValidationMiddleware validates JWT token for protected routes
+type subjectKey struct{}
+
+// Middleware validates JWT access tokens for protected routes.
 func (v *JWTValidator) Middleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
-			if authHeader == "" {
+			if authHeader == "" || len(r.Header.Values("Authorization")) != 1 {
 				v.respondUnauthorized(w, "Missing authorization header")
 				return
 			}
@@ -80,11 +80,12 @@ func (v *JWTValidator) Middleware() func(http.Handler) http.Handler {
 				return
 			}
 
-			// Add user info to request context for downstream services if needed
+			// Existing proxies consume trusted headers. Scoped routes instead use
+			// the verified subject from context and build fresh service requests.
 			r.Header.Set("X-User-ID", claims.UserID.String())
 			r.Header.Set("X-User-Role", claims.Role)
 
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), subjectKey{}, claims.UserID)))
 		})
 	}
 }

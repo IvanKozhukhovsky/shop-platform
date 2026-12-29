@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
@@ -24,6 +25,7 @@ import (
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/logger"
 	otelx "shop-platform/internal/common/otel"
+	"shop-platform/internal/common/scope"
 	"shop-platform/internal/orders"
 )
 
@@ -94,6 +96,16 @@ func main() {
 	}
 	log.Info("database connection established")
 
+	repo := orders.NewRepository(pool, log)
+	paymentClient := orders.NewHTTPPaymentClient(cfg.PaymentServiceURL, cfg.PaymentsToken, log)
+	if cfg.OrdersAccess != nil {
+		repo = orders.NewScopedRepository(pool, log, cfg.OrdersAccess.Pairs())
+		paymentClient = orders.NewScopedPaymentClient(cfg.PaymentServiceURL, cfg.PaymentsAccess, log)
+	}
+	if err := repo.ValidateScopes(context.Background()); err != nil {
+		log.Fatal("invalid Orders database scopes", zap.Error(err))
+	}
+
 	// Initialize Kafka producer
 	producer, err := kafka.NewProducer(cfg.KafkaBrokers, log)
 	if err != nil {
@@ -112,11 +124,9 @@ func main() {
 	ready.Store(true)
 
 	// Initialize components
-	repo := orders.NewRepository(pool, log)
 	metrics := orders.NewMetrics()
 
 	// Initialize HTTP clients
-	paymentClient := orders.NewHTTPPaymentClient(cfg.PaymentServiceURL, cfg.PaymentsToken, log)
 	catalogClient := orders.NewHTTPCatalogClient(cfg.CatalogServiceURL, log)
 
 	service := orders.NewService(repo, log, metrics, paymentClient, catalogClient, cfg.Currency)
@@ -135,7 +145,7 @@ func main() {
 	}
 
 	// Topics to consume
-	topics := []string{"inventory.events", "payments.events"}
+	topics := cfg.topics()
 
 	// Start consuming events
 	ctx, cancel := context.WithCancel(context.Background())
@@ -220,7 +230,11 @@ func main() {
 	})
 
 	// Register order routes
-	handler.RegisterRoutes(r, cfg.OrdersToken)
+	if cfg.OrdersAccess != nil {
+		handler.RegisterScopedRoutes(r, cfg.OrdersAccess)
+	} else {
+		handler.RegisterRoutes(r, cfg.OrdersToken)
+	}
 
 	// Start server
 	srv := &http.Server{
@@ -264,29 +278,73 @@ func main() {
 }
 
 type config struct {
-	Currency          string
-	PaymentsToken     string
-	OrdersToken       string
-	Port              string
-	DBURL             string
-	KafkaBrokers      []string
-	KafkaGroupID      string
-	KafkaTopic        string
-	PaymentServiceURL string
-	CatalogServiceURL string
-	LogLevel          string
-	OutboxBatchSize   int
-	OutboxInterval    time.Duration
+	OrdersAccess, PaymentsAccess *scope.Policy
+	Currency                     string
+	PaymentsToken                string
+	OrdersToken                  string
+	Port                         string
+	DBURL                        string
+	KafkaBrokers                 []string
+	KafkaGroupID                 string
+	KafkaTopic                   string
+	PaymentServiceURL            string
+	CatalogServiceURL            string
+	LogLevel                     string
+	OutboxBatchSize              int
+	OutboxInterval               time.Duration
 }
 
 func (c *config) validate() error {
 	if !regexp.MustCompile(`^[A-Z]{3}$`).MatchString(c.Currency) {
 		return fmt.Errorf("invalid ORDERS_CURRENCY")
 	}
+	var err error
+	c.OrdersAccess, err = scope.Load(os.Getenv("ORDERS_ACCESS_FILE"))
+	if err != nil {
+		return err
+	}
+	c.PaymentsAccess, err = scope.Load(os.Getenv("ORDERS_PAYMENTS_ACCESS_FILE"))
+	if err != nil {
+		return err
+	}
+	if c.OrdersAccess != nil || c.PaymentsAccess != nil {
+		if c.OrdersAccess == nil || c.PaymentsAccess == nil || len(c.OrdersAccess.Pairs()) != len(c.PaymentsAccess.Pairs()) {
+			return fmt.Errorf("configure matching Orders and Payments policies")
+		}
+		for _, pair := range c.OrdersAccess.Pairs() {
+			for _, permission := range []string{"payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund"} {
+				if _, ok := c.PaymentsAccess.Token(pair, permission); !ok {
+					return fmt.Errorf("missing grant for %s", permission)
+				}
+			}
+		}
+		u, err := url.Parse(c.PaymentServiceURL)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("invalid Payments endpoint")
+		}
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("ENV")), "production") && u.Scheme != "https" {
+			return fmt.Errorf("payment service requires HTTPS in production")
+		}
+		if c.KafkaTopic != "orders.events" {
+			return fmt.Errorf("publish v2 orders only to orders.events")
+		}
+		return kafka.RequireMTLS()
+	}
 	if c.OrdersToken == "" || c.PaymentsToken == "" {
 		return fmt.Errorf("ORDERS_SERVICE_TOKEN and PAYMENTS_SERVICE_TOKEN are required")
 	}
 	return nil
+}
+
+func (c *config) topics() []string {
+	if c.OrdersAccess == nil {
+		return []string{"inventory.events", "payments.events"}
+	}
+	topics := []string{"inventory.events"}
+	for _, pair := range c.OrdersAccess.Pairs() {
+		topics = append(topics, pair.Topic("payments.events"))
+	}
+	return topics
 }
 
 func loadConfig() *config {
