@@ -55,6 +55,9 @@ func TestScopedOrderGateway(t *testing.T) {
 	}
 
 	orders := pair.Path() + "/orders"
+	methods := orders + "/payment-methods"
+	quoteBody := fmt.Sprintf(`{"items":[{"product_id":"%s","qty":2}]}`, uuid.New())
+	createBody := strings.TrimSuffix(quoteBody, "}") + `,"method_id":"card","instrument_token":"pm_example"}`
 	detail := orders + "/" + order.String()
 	cancel := detail + "/cancel"
 	foreign := uuid.NewString()
@@ -72,9 +75,18 @@ func TestScopedOrderGateway(t *testing.T) {
 		}
 		p, owner, id := pair, user, order
 		switch r.URL.Path {
+		case methods:
+			body, e := io.ReadAll(r.Body)
+			if r.Method != "POST" || e != nil || string(body) != quoteBody {
+				t.Error("invalid checkout quote request")
+			}
+			fmt.Fprintf(w, `{"application_id":"%s","shop_id":"%s","amount_minor":900,"currency":"USD",
+				"methods":[{"method_id":"card","capture_mode":"manual","instrument_required":true,"provider":"private"}],
+				"account_id":"private","client_secret":"private"}`, pair.ApplicationID, pair.ShopID)
+			return
 		case orders:
 			body, e := io.ReadAll(r.Body)
-			if e != nil || string(body) != `{"items":[]}` || r.Header.Get("Idempotency-Key") != "checkout" {
+			if e != nil || string(body) != createBody || r.Header.Get("Idempotency-Key") != "checkout" {
 				t.Error("wrong create body or key")
 			}
 			w.WriteHeader(http.StatusCreated)
@@ -116,6 +128,11 @@ func TestScopedOrderGateway(t *testing.T) {
 		method, path, bearer string
 		status, calls        int
 	}{
+		{"POST", methods, access, 200, 1},
+		{"POST", methods, "", 401, 0},
+		{"POST", methods, admin, 403, 0},
+		{"POST", otherShop.Path() + "/orders/payment-methods", access, 403, 0},
+		{"POST", pair.Path() + "/payments/payment-methods", access, 404, 0},
 		{"POST", orders, access, 201, 1},
 		{"GET", detail, access, 200, 1},
 		{"POST", cancel, access, 204, 2},
@@ -140,7 +157,11 @@ func TestScopedOrderGateway(t *testing.T) {
 		{"POST", pair.Path() + "/payments/" + order.String() + "/operations", access, 404, 0},
 	} {
 		start := requests.Load()
-		req := httptest.NewRequest(tc.method, tc.path+"?shop_id=forged", strings.NewReader(`{"items":[]}`))
+		body := quoteBody
+		if tc.path == orders {
+			body = createBody
+		}
+		req := httptest.NewRequest(tc.method, tc.path+"?shop_id=forged", strings.NewReader(body))
 		if tc.bearer == "duplicate" {
 			req.Header.Add("Authorization", "Bearer "+access)
 			req.Header.Add("Authorization", "Bearer "+admin)
@@ -160,7 +181,11 @@ func TestScopedOrderGateway(t *testing.T) {
 		if rec.Code != tc.status || int(requests.Load()-start) != tc.calls {
 			t.Errorf("%s %s got %d, calls %d want %d/%d", tc.method, tc.path, rec.Code, requests.Load()-start, tc.status, tc.calls)
 		}
-		if (tc.status == 200 || tc.status == 201) != strings.Contains(rec.Body.String(), "challenge") {
+		if tc.path == methods && tc.status == 200 {
+			if !strings.Contains(rec.Body.String(), `"instrument_required":true`) || strings.Contains(rec.Body.String(), "private") {
+				t.Error("lost quote or leaked internal fields")
+			}
+		} else if (tc.status == 200 || tc.status == 201) != strings.Contains(rec.Body.String(), "challenge") {
 			t.Errorf("%s unexpected payment action exposure", tc.path)
 		}
 		if tc.status < 300 && !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {

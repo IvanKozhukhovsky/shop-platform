@@ -319,7 +319,7 @@ func (c *config) validate() error {
 			if _, ok := c.CatalogAccess.Token(pair, "catalog.read"); !ok {
 				return fmt.Errorf("missing grant for catalog.read")
 			}
-			for _, permission := range []string{"payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund"} {
+			for _, permission := range []string{"payments.methods", "payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund"} {
 				if _, ok := c.PaymentsAccess.Token(pair, permission); !ok {
 					return fmt.Errorf("missing grant for %s", permission)
 				}

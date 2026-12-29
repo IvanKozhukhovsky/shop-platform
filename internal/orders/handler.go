@@ -54,6 +54,7 @@ func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
 	}
 	const base = scope.Prefix + "/orders"
 	r.Post(base, guarded("orders.create", h.CreateOrder))
+	r.Post(base+"/payment-methods", guarded("orders.create", h.PaymentMethods))
 	r.Get(base+"/{id}", guarded("orders.read", h.GetOrder))
 	r.Post(base+"/{id}/cancel", guarded("orders.cancel", h.CancelOrder))
 }
@@ -92,6 +93,26 @@ func owner(r *http.Request) uuid.UUID {
 	return id
 }
 
+func decodeCheckout(w http.ResponseWriter, r *http.Request, dst any) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst) == nil && decoder.Decode(&struct{}{}) == io.EOF
+}
+
+func (h *Handler) PaymentMethods(w http.ResponseWriter, r *http.Request) {
+	var req PaymentMethodsRequest
+	if !decodeCheckout(w, r, &req) {
+		h.respondError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	result, err := h.service.PaymentMethods(r.Context(), &req)
+	if err != nil {
+		h.checkoutError(w, err)
+		return
+	}
+	h.respondJSON(w, http.StatusOK, result)
+}
+
 // CreateOrder handles POST /api/v1/orders
 func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -100,9 +121,7 @@ func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	var req CreateOrderRequest
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
+	if !decodeCheckout(w, r, &req) {
 		h.respondError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -115,21 +134,25 @@ func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		req.IdempotencyKey = keys[0]
 	}
 	order, err := h.service.CreateOrder(r.Context(), owner(r), &req)
-	if errors.Is(err, ErrCheckoutConflict) {
-		h.respondError(w, http.StatusConflict, ErrCheckoutConflict.Error())
-		return
-	}
-	if errors.Is(err, ErrInvalidOrder) {
-		h.respondError(w, http.StatusBadRequest, ErrInvalidOrder.Error())
-		return
-	}
 	if err != nil {
-		h.logger.Error("failed to create order", zap.Error(err))
-		h.respondError(w, http.StatusInternalServerError, "failed to create order")
+		h.checkoutError(w, err)
 		return
 	}
-
 	h.respondJSON(w, http.StatusCreated, order.ToResponse())
+}
+
+func (h *Handler) checkoutError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrCheckoutConflict):
+		h.respondError(w, http.StatusConflict, ErrCheckoutConflict.Error())
+	case errors.Is(err, ErrInvalidOrder):
+		h.respondError(w, http.StatusBadRequest, ErrInvalidOrder.Error())
+	case errors.Is(err, ErrPaymentUnavailable):
+		h.respondError(w, http.StatusServiceUnavailable, "payment methods unavailable")
+	default:
+		h.logger.Error("checkout failed", zap.Error(err))
+		h.respondError(w, http.StatusInternalServerError, "checkout failed")
+	}
 }
 
 // GetOrder handles GET /api/v1/orders/{id}

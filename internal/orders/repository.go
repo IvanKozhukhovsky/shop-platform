@@ -97,11 +97,11 @@ func (r *Repository) CreateOrderWithOutbox(ctx context.Context, order *Order, fi
 		// Insert order
 		tag, err := tx.Exec(ctx,
 			`INSERT INTO orders (id, user_id, status, total_cents, currency, payment_method, created_at, updated_at,
-             checkout_key_hash, checkout_request_hash, application_id, shop_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9,''), NULLIF($10,''),$11,$12)
+             checkout_key_hash, checkout_request_hash, application_id, shop_id, method_id, capture_mode)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9,''), NULLIF($10,''),$11,$12,$13,$14)
              ON CONFLICT ON CONSTRAINT orders_checkout_key DO NOTHING`,
 			order.ID, order.UserID, order.Status, order.TotalCents, order.Currency, order.paymentMethod, order.CreatedAt, order.UpdatedAt,
-			fingerprint.keyHash, fingerprint.requestHash, order.ApplicationID, order.ShopID,
+			fingerprint.keyHash, fingerprint.requestHash, order.ApplicationID, order.ShopID, order.MethodID, order.CaptureMode,
 		)
 		if err != nil {
 			return err
@@ -152,7 +152,7 @@ func nullUUID(u uuid.UUID) interface{} {
 const orderColumns = `id, user_id, status, total_cents, currency, latest_payment_id,
     payment_status, payment_method, client_secret, next_action_url, cancellation_pending,
     cancellation_attempt, payment_command, created_at, updated_at, application_id, shop_id,
-    payment_version, payment_operation_id, payment_operation`
+    payment_version, payment_operation_id, payment_operation, method_id, capture_mode`
 
 func scanOrder(row pgx.Row) (*Order, error) {
 	var order Order
@@ -160,7 +160,7 @@ func scanOrder(row pgx.Row) (*Order, error) {
 	err := row.Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &paymentID,
 		&order.PaymentStatus, &order.paymentMethod, &order.clientSecret, &order.nextActionURL,
 		&order.CancellationPending, &order.cancellationAttempt, &order.command, &order.CreatedAt, &order.UpdatedAt,
-		&order.ApplicationID, &order.ShopID, &order.paymentVersion, &operationID, &order.operation)
+		&order.ApplicationID, &order.ShopID, &order.paymentVersion, &operationID, &order.operation, &order.MethodID, &order.CaptureMode)
 	if err == pgx.ErrNoRows {
 		return nil, ErrOrderNotFound
 	}

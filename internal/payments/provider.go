@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+
+	"shop-platform/internal/common/paymentv2"
 )
 
 // ProviderName identifies a payment service implementation (config + routing).
@@ -30,6 +32,8 @@ var ErrPaymentMethodRequired = errors.New("payment_method is required")
 // PaymentProvider abstracts authorize/capture/refund/void against a PSP.
 type PaymentProvider interface {
 	Name() ProviderName
+	// ValidateInstrument is local. Discovery and validation must never initiate a payment.
+	ValidateInstrument(method, mode, token string) bool
 
 	Authorize(ctx context.Context, in *ProviderAuthorizeInput) (*ProviderResult, error)
 	Capture(ctx context.Context, in *ProviderCaptureInput) (*ProviderResult, error)
@@ -44,8 +48,11 @@ type ProviderInput struct {
 	OrderID           uuid.UUID
 	AmountCents       int
 	Currency          string
+	MethodID          string
+	CaptureMode       string
 	PaymentMethod     string
 	ProviderPaymentID string
+	legacyMethodForm  bool
 }
 
 type ProviderAuthorizeInput = ProviderInput
@@ -57,6 +64,7 @@ type ProviderResult struct {
 	ProviderPaymentID string
 	RefundID          string
 	Status            PaymentStatus
+	NextAction        *paymentv2.NextAction
 	ClientSecret      string
 	NextActionURL     string
 }

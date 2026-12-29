@@ -2,9 +2,9 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: Payments API v2
-  version: 2.0.0
+  version: 2.1.0
   description: |
-    Межсервисный API включается через PAYMENTS_ACCESS_FILE. Доступна карта с ручным списанием.
+    Межсервисный API включается через PAYMENTS_ACCESS_FILE и PAYMENTS_CONNECTIONS_FILE.
     Учетные данные сервиса связывают приложение с разрешёнными магазинами и операциями.
     Параметры пути сами по себе доступа не дают.
 servers:
@@ -12,6 +12,46 @@ servers:
 security:
   - serviceIdentity: []
 paths:
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/methods:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+    post:
+      operationId: listOrCheckPaymentMethods
+      summary: Получить способы оплаты или проверить выбранный способ
+      description: |
+        Сумма и валюта поступают от доверенного сервера. Без method_id возвращаются
+        все доступные варианты. При наличии method_id проверяется выбранный способ
+        и требуемый токен. Запрос не создаёт попытку и не резервирует сумму.
+      x-required-permission: payments.methods
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MethodQuery'
+      responses:
+        '200':
+          description: Список вариантов или один проверенный способ
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Methods'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: Список временно недоступен. Повторите проверку перед оформлением.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/v2/applications/{application_id}/shops/{shop_id}/payments:
     parameters:
       - $ref: '#/components/parameters/Application'
@@ -270,6 +310,47 @@ components:
               - properties:
                   code: { enum: [outcome_unknown, unavailable] }
   schemas:
+    MethodQuery:
+      type: object
+      additionalProperties: false
+      required: [amount_minor, currency]
+      dependentRequired:
+        instrument_token: [method_id]
+      properties:
+        amount_minor:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/amount'
+        currency:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/currency'
+        method_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/method'
+        instrument_token:
+          $ref: '#/components/schemas/CreatePayment/properties/instrument_token'
+    Methods:
+      type: object
+      additionalProperties: false
+      required: [application_id, shop_id, amount_minor, currency, methods]
+      properties:
+        application_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+        shop_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+        amount_minor:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/amount'
+        currency:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/currency'
+        methods:
+          type: array
+          uniqueItems: true
+          items:
+            type: object
+            additionalProperties: false
+            required: [method_id, capture_mode, instrument_required]
+            properties:
+              method_id:
+                $ref: '../contracts/payments/payment.schema.json#/$defs/method'
+              capture_mode:
+                $ref: '../contracts/payments/payment.schema.json#/$defs/mode'
+              instrument_required: {type: boolean}
     CreatePayment:
       type: object
       additionalProperties: false
@@ -326,15 +407,15 @@ components:
       oneOf:
         - properties:
             type: { const: sdk }
-            client_secret: { type: string, minLength: 1 }
+            client_secret: { type: string, minLength: 1, maxLength: 4096 }
           required: [client_secret]
         - properties:
             type: { const: redirect }
-            url: { type: string, format: uri, pattern: '^https://' }
+            url: { type: string, format: uri, pattern: '^https://', maxLength: 8192 }
           required: [url]
         - properties:
             type: { const: qr }
-            payload: { type: string, minLength: 1 }
+            payload: { type: string, minLength: 1, maxLength: 2953 }
           required: [payload]
       unevaluatedProperties: false
     Error:

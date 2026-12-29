@@ -36,6 +36,10 @@ func TestScopedConfig(t *testing.T) {
 		t.Fatal("accepted incomplete payments permissions")
 	}
 	t.Setenv("ORDERS_PAYMENTS_ACCESS_FILE", write("payments", `"payments.create","payments.read","payments.capture","payments.refund","payments.void"`))
+	if loadConfig().validate() == nil {
+		t.Fatal("missing payments.methods grant")
+	}
+	t.Setenv("ORDERS_PAYMENTS_ACCESS_FILE", write("payments", `"payments.methods","payments.create","payments.read","payments.capture","payments.refund","payments.void"`))
 	t.Setenv("ORDERS_CATALOG_ACCESS_FILE", "")
 	if loadConfig().validate() == nil {
 		t.Fatal("missing scoped catalog policy")

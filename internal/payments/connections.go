@@ -26,8 +26,12 @@ var configField = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 // encoding/json accepts duplicate keys and case-insensitive aliases. Both
 // would make the deployment's choice of account or enabled flag ambiguous.
 func validConfigKeys(d *json.Decoder) bool {
+	return validJSONFields(d, true)
+}
+
+func validJSONFields(d *json.Decoder, allowEmpty bool) bool {
 	tok, err := d.Token()
-	if err != nil || tok == nil {
+	if err != nil || tok == nil || (!allowEmpty && tok == "") {
 		return false
 	}
 	switch tok {
@@ -36,14 +40,14 @@ func validConfigKeys(d *json.Decoder) bool {
 		for d.More() {
 			field, err := d.Token()
 			key, ok := field.(string)
-			if err != nil || !ok || !configField.MatchString(key) || seen[key] || !validConfigKeys(d) {
+			if err != nil || !ok || !configField.MatchString(key) || seen[key] || !validJSONFields(d, allowEmpty) {
 				return false
 			}
 			seen[key] = true
 		}
 	case json.Delim('['):
 		for d.More() {
-			if !validConfigKeys(d) {
+			if !validJSONFields(d, allowEmpty) {
 				return false
 			}
 		}
@@ -109,33 +113,33 @@ func (r *ProviderRegistry) resolve(pair scope.Pair, id uuid.UUID, account string
 // The database check fences an old replica after the new manifest commits.
 // An already reserved attempt always uses its stored identity instead.
 func (r *ProviderRegistry) selectConnection(ctx context.Context, tx pgx.Tx, op *operation) (*connection, error) {
-	if r.connections == nil {
+	if r.connections == nil && !op.Valid() {
 		return &connection{connectionInfo: connectionInfo{Provider: r.defaultName}}, nil
 	}
 	if op.Create == nil || !op.Valid() {
 		return nil, errConnection
 	}
 	in := op.Create
-	for _, c := range r.connections {
-		if c.Pair != op.Pair || !c.Enabled {
+	for _, o := range r.offers(op.Pair, in.Currency, in.AmountMinor) {
+		if o.method.MethodID != in.MethodID || o.method.CaptureMode != in.CaptureMode {
 			continue
 		}
-		for _, cap := range c.Capabilities {
-			if cap.Method != in.MethodID || cap.Mode != in.CaptureMode || !cap.accepts(in.Currency, in.AmountMinor) {
-				continue
-			}
+		c := o.connection
+		if r.connections != nil {
 			var revision int64
 			err := tx.QueryRow(ctx, `SELECT revision FROM payments.connections WHERE id=$1 AND enabled FOR SHARE`, c.ID).Scan(&revision)
 			if err != nil || revision != r.revision {
 				return nil, errConnection
 			}
-			return c, nil
 		}
+		if !c.provider.ValidateInstrument(in.MethodID, in.CaptureMode, in.InstrumentToken) {
+			return nil, errInvalidRequest
+		}
+		return c, nil
 	}
 	// A currency or range could have just been enabled on another replica.
-	var revision int64
-	if err := tx.QueryRow(ctx, `SELECT revision FROM payments.connection_revisions ORDER BY revision DESC LIMIT 1`).Scan(&revision); err != nil || revision != r.revision {
-		return nil, errConnection
+	if err := r.checkRevision(ctx, tx); err != nil {
+		return nil, err
 	}
 	return nil, errInvalidRequest
 }
@@ -160,7 +164,7 @@ func (m *manifest) validate(pairs []scope.Pair) error {
 	}
 	type route struct {
 		scope.Pair
-		method, mode, currency string
+		method, currency string
 	}
 	active := map[route]bool{}
 	modes := map[scope.Pair]string{}
@@ -195,11 +199,12 @@ func (m *manifest) validate(pairs []scope.Pair) error {
 			adopted[c.Pair][c.Provider] = true
 		}
 		for _, cap := range c.Capabilities {
-			if cap.Method != "card" || cap.Mode != "manual" || cap.Minimum < 1 || cap.Maximum < cap.Minimum || cap.Maximum > 9007199254740991 || len(cap.Currencies) == 0 {
+			if _, ok := adapterMethod(c.Provider, cap.Method, cap.Mode); !ok || cap.Minimum < 1 || cap.Maximum < cap.Minimum || cap.Maximum > 9007199254740991 || len(cap.Currencies) == 0 {
 				return errConnection
 			}
 			for _, currency := range cap.Currencies {
-				key := route{c.Pair, cap.Method, cap.Mode, currency}
+				// A buyer selects a method, not a capture mode or account.
+				key := route{c.Pair, cap.Method, currency}
 				if !currencyCode.MatchString(currency) || (c.Enabled && active[key]) {
 					return errConnection
 				}

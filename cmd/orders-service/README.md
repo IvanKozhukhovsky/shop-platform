@@ -8,13 +8,14 @@ Orders хранит заказы и координирует резервиро�
 
 | Запрос через Gateway | Необходимое право Gateway |
 | --- | --- |
+| `POST /api/v2/applications/{application_id}/shops/{shop_id}/orders/payment-methods` | `orders.create` |
 | `POST /api/v2/applications/{application_id}/shops/{shop_id}/orders` | `orders.create` |
 | `GET /api/v2/applications/{application_id}/shops/{shop_id}/orders/{id}` | `orders.read` |
 | `POST /api/v2/applications/{application_id}/shops/{shop_id}/orders/{id}/cancel` | `orders.cancel` и `orders.read` для предварительной проверки |
 
-Тело заказа совпадает с примером ниже. Идентификатор заказа передаётся в [Payments v2](../../docs/openapi/payments-v2.yaml) как `external_order_id`. Для карточного сценария используются `method_id=card`, `capture_mode=manual`, `amount_minor=total_cents`. Ответ дополнен `application_id` и `shop_id`. При `requires_action` только GET владельца получает объект `next_action` из текущего снимка Payments. В Kafka и БД Orders это действие не переносится.
+Для [выбора способа оплаты](../../docs/PAYMENT_METHODS.md) укажите `method_id` и при необходимости `instrument_token`. Прежнее поле `payment_method` поддерживается для карточных заказов. Идентификатор заказа передаётся в [Payments v2](../../docs/openapi/payments-v2.yaml) как `external_order_id`. Для карточного сценария используются `method_id=card`, `capture_mode=manual`, `amount_minor=total_cents`. Ответ дополнен `application_id` и `shop_id`. При `requires_action` только GET владельца получает объект `next_action` из текущего снимка Payments. В Kafka и БД Orders это действие не переносится.
 
-Настройте пути к трём файлам политик до запуска. `ORDERS_CATALOG_ACCESS_FILE` предоставляет чтение цен через `catalog.read`. `ORDERS_ACCESS_FILE` разрешает команды Gateway. `ORDERS_PAYMENTS_ACCESS_FILE` предоставляет Orders права `payments.create`, `payments.read`, `payments.capture`, `payments.void` и `payments.refund` для тех же пар. Секреты входящих и исходящих вызовов должны различаться. Первая запись в массиве `tokens` служит для отправки. При ротации сначала разрешите оба токена у получателя, затем переключите отправителя. После обновления всех процессов удалите старую запись. В production требуются HTTPS для Payments и клиентские сертификаты Kafka.
+Настройте пути к трём файлам политик до запуска. `ORDERS_CATALOG_ACCESS_FILE` предоставляет чтение цен через `catalog.read`. `ORDERS_ACCESS_FILE` разрешает команды Gateway. `ORDERS_PAYMENTS_ACCESS_FILE` предоставляет Orders права `payments.methods`, `payments.create`, `payments.read`, `payments.capture`, `payments.void` и `payments.refund` для тех же пар. Секреты входящих и исходящих вызовов должны различаться. Первая запись в массиве `tokens` служит для отправки. При ротации сначала разрешите оба токена у получателя, затем переключите отправителя. После обновления всех процессов удалите старую запись. В production требуются HTTPS для Payments и клиентские сертификаты Kafka.
 
 Сервис читает `payments.events.v2.<application_id>.<shop_id>` по разрешённым парам. Публикация и приём внутренних событий магазина используют `orders.events` и `inventory.events` с идентификаторами приложения и магазина в данных. Список пар в политике должен охватывать все заказы и события этой базы. В режиме v2 прежние маршруты и подписка на `payments.events` отключены.
 
@@ -66,7 +67,7 @@ Orders хранит заказы и координирует резервиро�
 
 ## Запуск
 
-Примените миграции `infra/sql/orders`, включая `005_order_item_currency`. Для v1 оставьте пути к файлам политик пустыми и настройте две обязательные переменные `ORDERS_SERVICE_TOKEN` для пары Gateway и Orders и `PAYMENTS_SERVICE_TOKEN` для пары Orders и Payments. Используйте разные секреты из защищённой конфигурации.
+Примените миграции `infra/sql/orders`, включая `006_payment_methods`. Для v1 оставьте пути к файлам политик пустыми и настройте две обязательные переменные `ORDERS_SERVICE_TOKEN` для пары Gateway и Orders и `PAYMENTS_SERVICE_TOKEN` для пары Orders и Payments. Используйте разные секреты из защищённой конфигурации.
 
 | Переменная | Значение по умолчанию |
 | --- | --- |

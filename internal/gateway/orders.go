@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common"
+	"shop-platform/internal/common/paymentv2"
 	"shop-platform/internal/common/scope"
 )
 
@@ -21,6 +23,8 @@ type scopedOrders struct {
 	client *http.Client
 	log    *zap.Logger
 }
+
+const paymentMethodsPath = "/payment-methods"
 
 // RegisterScopedOrders exposes buyer actions only. Payments commands remain
 // internal, and no wildcard route can forward a caller-selected service path.
@@ -33,9 +37,10 @@ func RegisterScopedOrders(r chi.Router, cfg *Config, log *zap.Logger) {
 		},
 	}
 	const path = scope.Prefix + "/orders"
-	r.Post(path, h.handle("orders.create"))
-	r.Get(path+"/{id}", h.handle("orders.read"))
-	r.Post(path+"/{id}/cancel", h.handle("orders.cancel"))
+	r.Post(path, h.handle("orders.create", ""))
+	r.Post(path+paymentMethodsPath, h.handle("orders.create", paymentMethodsPath))
+	r.Get(path+"/{id}", h.handle("orders.read", ""))
+	r.Post(path+"/{id}/cancel", h.handle("orders.cancel", ""))
 }
 
 type orderIdentity struct {
@@ -44,10 +49,10 @@ type orderIdentity struct {
 	UserID uuid.UUID `json:"user_id"`
 }
 
-func (h *scopedOrders) handle(permission string) http.HandlerFunc {
+func (h *scopedOrders) handle(permission, suffix string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
-		status, body := h.authorizeAndCall(w, r, permission)
+		status, body := h.authorizeAndCall(w, r, permission, suffix)
 		if status == http.StatusNoContent || status == http.StatusAccepted {
 			w.WriteHeader(status)
 			return
@@ -65,7 +70,7 @@ func (h *scopedOrders) handle(permission string) http.HandlerFunc {
 	}
 }
 
-func (h *scopedOrders) authorizeAndCall(w http.ResponseWriter, r *http.Request, permission string) (int, []byte) {
+func (h *scopedOrders) authorizeAndCall(w http.ResponseWriter, r *http.Request, permission, suffix string) (int, []byte) {
 	user, ok := r.Context().Value(subjectKey{}).(uuid.UUID)
 	if !ok || user == uuid.Nil {
 		return http.StatusUnauthorized, nil
@@ -82,7 +87,7 @@ func (h *scopedOrders) authorizeAndCall(w http.ResponseWriter, r *http.Request, 
 	path := pair.Path() + "/orders"
 	if permission == "orders.create" {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		return h.call(r, http.MethodPost, path, token, want, r.Body)
+		return h.call(r, http.MethodPost, path+suffix, token, want, r.Body)
 	}
 
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -133,18 +138,52 @@ func (h *scopedOrders) call(r *http.Request, method, path, token string, want or
 		}
 		return http.StatusBadGateway, nil
 	}
-	if (method == http.MethodGet && resp.StatusCode != http.StatusOK) ||
-		(method == http.MethodPost && resp.StatusCode != http.StatusCreated) {
+	isQuote := strings.HasSuffix(path, paymentMethodsPath)
+	expected := http.StatusOK
+	if method == http.MethodPost && !isQuote {
+		expected = http.StatusCreated
+	}
+	if resp.StatusCode != expected {
 		return http.StatusBadGateway, nil
 	}
 	const maxResponse = 2 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil || len(data) > maxResponse {
+		return http.StatusBadGateway, nil
+	}
+	if isQuote {
+		return checkedMethods(data, want.Pair)
+	}
 	var got orderIdentity
-	if err != nil || len(data) > maxResponse || json.Unmarshal(data, &got) != nil || got.ID == uuid.Nil {
+	if json.Unmarshal(data, &got) != nil || got.ID == uuid.Nil {
 		return http.StatusBadGateway, nil
 	}
 	if got.Pair != want.Pair || got.UserID != want.UserID || (want.ID != uuid.Nil && got.ID != want.ID) {
 		return http.StatusNotFound, nil
 	}
 	return resp.StatusCode, data
+}
+
+var quoteCurrency = regexp.MustCompile(`^[A-Z]{3}$`)
+
+// The quote precedes the order and has no owner ID. Check the store and
+// serialize only the public fields, never provider or account details.
+func checkedMethods(data []byte, pair scope.Pair) (int, []byte) {
+	var quote paymentv2.Methods
+	if json.Unmarshal(data, &quote) != nil || quote.Pair != pair || !quoteCurrency.MatchString(quote.Currency) ||
+		quote.AmountMinor < 1 || quote.AmountMinor > 9007199254740991 || quote.Methods == nil {
+		return http.StatusBadGateway, nil
+	}
+	seen := make(map[string]bool, len(quote.Methods))
+	for _, m := range quote.Methods {
+		if !paymentv2.ValidMethodID(m.MethodID) || seen[m.MethodID] || (m.CaptureMode != "manual" && m.CaptureMode != "automatic") {
+			return http.StatusBadGateway, nil
+		}
+		seen[m.MethodID] = true
+	}
+	body, err := json.Marshal(quote)
+	if err != nil {
+		return http.StatusBadGateway, nil
+	}
+	return http.StatusOK, body
 }

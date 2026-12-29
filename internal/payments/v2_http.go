@@ -1,6 +1,7 @@
 package payments
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,7 @@ func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
 		r.Post("/api/v1/payments/webhooks/stripe", h.stripeWebhook)
 	}
 	const base = scope.Prefix + "/payments"
+	r.Post(base+"/methods", h.scoped(policy, "methods"))
 	r.Post(base, h.scoped(policy, "create"))
 	r.Get(base+"/{payment_id}", h.scoped(policy, "read"))
 	r.Post(base+"/{payment_id}/operations", h.scoped(policy, "operation"))
@@ -57,6 +59,20 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 			w.WriteHeader(code)
 			return
 		}
+		if route == "methods" {
+			var query paymentv2.MethodQuery
+			if !decodeV2(w, r, &query) {
+				h.v2Error(w, errInvalidRequest)
+				return
+			}
+			methods, err := h.service.methods(r.Context(), pair, query)
+			if err != nil {
+				h.v2Error(w, err)
+				return
+			}
+			h.respond(w, http.StatusOK, methods)
+			return
+		}
 		var id uuid.UUID
 		if route != "create" {
 			raw := chi.URLParam(r, "payment_id")
@@ -83,7 +99,7 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 		op := &operation{Pair: pair, Kind: action, Key: key, PaymentID: id}
 		if route == "create" {
 			in := new(paymentv2.Create)
-			if !decodeV2(w, r, in) || !validCreate(in) {
+			if !decodeV2(w, r, in) {
 				h.v2Error(w, errInvalidRequest)
 				return
 			}
@@ -98,22 +114,30 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 }
 
 func decodeV2(w http.ResponseWriter, r *http.Request, dst any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	// Optional fields are omitted on the wire. Explicit nulls or empty
+	// strings must not turn validation of a selection into discovery.
+	if err != nil || !utf8.Valid(raw) || !validJSONFields(json.NewDecoder(bytes.NewReader(raw)), false) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	return decoder.Decode(dst) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
-// Only the currently deployed manual card capability is advertised. Further
-// methods require a compatible provider, not an emulation through capture.
+// The selected adapter validates its instrument and mode when reserving the
+// attempt. A replay is always bound to the originally reserved connection.
 func validCreate(c *paymentv2.Create) bool {
-	return c.PaymentID != uuid.Nil && strings.TrimSpace(c.ExternalOrderID) != "" &&
+	return c != nil && c.PaymentID != uuid.Nil && strings.TrimSpace(c.ExternalOrderID) != "" &&
 		utf8.RuneCountInString(c.ExternalOrderID) <= 128 && !strings.ContainsRune(c.ExternalOrderID, 0) &&
-		c.AmountMinor > 0 && c.AmountMinor <= 9007199254740991 && currencyCode.MatchString(c.Currency) &&
-		c.MethodID == "card" && c.CaptureMode == "manual" &&
-		(c.InstrumentToken == "" || stripeMethod.MatchString(c.InstrumentToken))
+		validAmount(c.AmountMinor, c.Currency) && paymentv2.ValidMethodID(c.MethodID) &&
+		(c.CaptureMode == "manual" || c.CaptureMode == "automatic") && paymentv2.ValidInstrumentToken(c.InstrumentToken)
 }
 
 func (s *Service) executeV2(ctx context.Context, op *operation) error {
+	if !op.Valid() || (op.Kind == authorize && (!validCreate(op.Create) || op.Create.PaymentID != op.PaymentID)) {
+		return errInvalidRequest
+	}
 	// A foreign active lease must not affect either the status or the
 	// response time for a command targeting an inaccessible attempt.
 	if op.Kind != authorize {
