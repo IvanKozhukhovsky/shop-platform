@@ -29,6 +29,7 @@ func (r *Repository) ValidateScopes(ctx context.Context, policy *scope.Policy) e
 		}
 	}
 	rows, err := r.db.Query(ctx, `SELECT application_id,shop_id FROM payments.payments
+        UNION SELECT application_id,shop_id FROM payments.connections
         UNION SELECT application_id,shop_id FROM payments.idempotency_keys
         UNION SELECT application_id,shop_id FROM payments.outbox WHERE processed_at IS NULL`)
 	if err != nil {

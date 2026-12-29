@@ -123,16 +123,20 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 		if fresh && op.Kind == authorize {
 			// A replay belongs to the provider stored on the original attempt,
 			// even when the default provider has since changed.
-			if s.registry.DefaultName() == ProviderStripe && !stripeMethod.MatchString(req.PaymentMethod) {
+			c, err := s.registry.selectConnection(ctx, tx, op)
+			if err != nil {
+				return err
+			}
+			if c.Provider == ProviderStripe && !stripeMethod.MatchString(req.PaymentMethod) {
 				return ErrPaymentMethodRequired
 			}
 			var external *string
 			if op.Valid() {
 				external = &op.Create.ExternalOrderID
 			}
-			tag, err := tx.Exec(ctx, `INSERT INTO payments.payments(id,order_id,amount_cents,currency,provider_name,payment_method,application_id,shop_id,external_order_id)
-                VALUES($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,$9) ON CONFLICT DO NOTHING`,
-				op.PaymentID, req.OrderID, req.AmountCents, req.Currency, s.registry.DefaultName(), req.PaymentMethod, op.ApplicationID, op.ShopID, external)
+			tag, err := tx.Exec(ctx, `INSERT INTO payments.payments(id,order_id,amount_cents,currency,provider_name,payment_method,application_id,shop_id,external_order_id,connection_id,account_id)
+                VALUES($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,$9,NULLIF($10::uuid,'00000000-0000-0000-0000-000000000000'),NULLIF($11,'')) ON CONFLICT DO NOTHING`,
+				op.PaymentID, req.OrderID, req.AmountCents, req.Currency, c.Provider, req.PaymentMethod, op.ApplicationID, op.ShopID, external, c.ID, c.Account)
 			if err != nil {
 				return err
 			}

@@ -134,16 +134,16 @@ func main() {
 	// Компоненты
 	repo := payments.NewRepository(pool, log)
 	metrics := payments.NewMetrics()
-	providerRegistry, err := payments.NewProviderRegistry()
-	if err != nil {
-		log.Fatal("failed to init payment providers", zap.Error(err))
-	}
-	log.Info("payment provider configured", zap.String("provider", string(providerRegistry.DefaultName())))
-	service := payments.NewService(repo, log, metrics, cfg.IdempotencyTTL, providerRegistry)
-	token := strings.TrimSpace(os.Getenv("PAYMENTS_SERVICE_TOKEN"))
 	if err := repo.ValidateScopes(rootCtx, policy); err != nil {
 		log.Fatal("payment scope validation failed", zap.Error(err))
 	}
+	providerRegistry, err := repo.ConfigureConnections(rootCtx, policy, os.Getenv("PAYMENTS_CONNECTIONS_FILE"))
+	if err != nil {
+		log.Fatal("failed to init payment providers", zap.Error(err))
+	}
+	log.Info("payment routing configured", zap.Bool("scoped", policy != nil))
+	service := payments.NewService(repo, log, metrics, cfg.IdempotencyTTL, providerRegistry)
+	token := strings.TrimSpace(os.Getenv("PAYMENTS_SERVICE_TOKEN"))
 	if policy == nil && token == "" {
 		log.Fatal("PAYMENTS_SERVICE_TOKEN must be set")
 	}

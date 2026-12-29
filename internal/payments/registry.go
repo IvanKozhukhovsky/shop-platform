@@ -5,16 +5,20 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 type ProviderRegistry struct {
+	revision    int64
+	connections map[uuid.UUID]*connection
 	defaultName ProviderName
 	providers   map[ProviderName]PaymentProvider
 }
 
 func NewProviderRegistry() (*ProviderRegistry, error) {
 	name := ProviderName(strings.ToLower(strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER"))))
-	production := os.Getenv("ENV") == "production"
+	production := strings.EqualFold(strings.TrimSpace(os.Getenv("ENV")), "production")
 	if name == "" && !production {
 		name = ProviderMock
 	}
@@ -37,23 +41,30 @@ func NewProviderRegistry() (*ProviderRegistry, error) {
 			return nil, fmt.Errorf("custom Stripe API base is disabled in production")
 		}
 		stripe := NewStripeProvider(secret, apiBase)
-		switch strings.ToLower(strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_USE_SDK"))) {
-		case "true":
-			stripe.useSDK = true
-		case "", "false":
-		default:
-			return nil, fmt.Errorf("PAYMENT_STRIPE_USE_SDK must be true or false")
-		}
-		stripe.returnURL = strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_RETURN_URL"))
-		if stripe.returnURL != "" {
-			u, err := url.Parse(stripe.returnURL)
-			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
-				return nil, fmt.Errorf("PAYMENT_STRIPE_RETURN_URL must be an HTTPS URL")
-			}
+		if err := stripe.configure(); err != nil {
+			return nil, err
 		}
 		registry.providers[ProviderStripe] = stripe
 	}
 	return registry, nil
+}
+
+func (stripe *StripeProvider) configure() error {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_USE_SDK"))) {
+	case "true":
+		stripe.useSDK = true
+	case "", "false":
+	default:
+		return fmt.Errorf("PAYMENT_STRIPE_USE_SDK must be true or false")
+	}
+	stripe.returnURL = strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_RETURN_URL"))
+	if stripe.returnURL != "" {
+		u, err := url.Parse(stripe.returnURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return fmt.Errorf("PAYMENT_STRIPE_RETURN_URL must be an HTTPS URL")
+		}
+	}
+	return nil
 }
 
 func (r *ProviderRegistry) DefaultName() ProviderName { return r.defaultName }
