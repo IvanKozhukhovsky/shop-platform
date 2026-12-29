@@ -11,7 +11,7 @@ Consumer groups создаются автоматически при запус�
 | `notification-service` | `notification-service` | `orders.events` |
 | `inventory-service` | `inventory-service` | `orders.events` |
 | `orders-service` | `orders-service` | `inventory.events`, `payments.events` |
-| `reporting-service` | `reporting-service` | `orders.events`, `payments.events` |
+| `reporting-service` | `reporting-service` | `orders.events` |
 
 **Важно:** Consumer groups создаются автоматически при первом подключении consumer'а к топику. Вам не нужно создавать их вручную.
 

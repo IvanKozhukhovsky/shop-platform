@@ -3,29 +3,19 @@ package inventory
 import (
 	"encoding/json"
 	"net/http"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-
-	"shop-platform/internal/common/idempotency"
 )
 
 type Handler struct {
-	service          *Service
-	logger           *zap.Logger
-	idempotency      *idempotency.Handler
-	idempotencyStore *idempotency.PostgresStore
+	service *Service
+	logger  *zap.Logger
 }
 
-func NewHandler(service *Service, logger *zap.Logger, idempotencyStore *idempotency.PostgresStore) *Handler {
-	return &Handler{
-		service:          service,
-		logger:           logger,
-		idempotencyStore: idempotencyStore,
-		idempotency:      idempotency.NewHandler(idempotencyStore, logger, 24*3600*time.Second), // 24 hours TTL
-	}
+func NewHandler(service *Service, logger *zap.Logger) *Handler {
+	return &Handler{service: service, logger: logger}
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
@@ -46,47 +36,10 @@ func (h *Handler) AdjustStock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	traceID := r.Header.Get("X-Trace-Id")
-	idempotencyKey := idempotency.GetIdempotencyKeyFromHeader(r.Header.Get("Idempotency-Key"))
-
-	var resp *AdjustStockResponse
-	var err error
-
-	if idempotencyKey != "" {
-		// Execute with idempotency (Execute's error is the handler fn error, e.g. insufficient stock)
-		result, execErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
-			serviceResp, serviceErr := h.service.AdjustStock(r.Context(), &req, idempotencyKey, traceID)
-			if serviceErr != nil {
-				return nil, serviceErr
-			}
-			return json.Marshal(serviceResp)
-		})
-
-		if execErr != nil {
-			if execErr.Error() == "request is still being processed" {
-				h.respondError(w, http.StatusConflict, "Request is still being processed")
-				return
-			}
-			// Business / service errors from the wrapped handler
-			if execErr == ErrInsufficientStock || execErr == ErrInvalidQuantity || execErr == ErrStockNotFound {
-				h.handleServiceError(w, execErr)
-				return
-			}
-			h.logger.Error("idempotency error", zap.Error(execErr))
-			h.respondError(w, http.StatusInternalServerError, "Internal server error")
-			return
-		}
-
-		if unmarshalErr := json.Unmarshal(result, &resp); unmarshalErr != nil {
-			h.respondError(w, http.StatusInternalServerError, "Internal server error")
-			return
-		}
-	} else {
-		resp, err = h.service.AdjustStock(r.Context(), &req, "", traceID)
-		if err != nil {
-			h.handleServiceError(w, err)
-			return
-		}
+	resp, err := h.service.AdjustStock(r.Context(), &req, r.Header.Get("Idempotency-Key"), r.Header.Get("X-Trace-Id"))
+	if err != nil {
+		h.handleServiceError(w, err)
+		return
 	}
 
 	h.respondJSON(w, http.StatusOK, resp)
@@ -109,45 +62,10 @@ func (h *Handler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	traceID := r.Header.Get("X-Trace-Id")
-	idempotencyKey := idempotency.GetIdempotencyKeyFromHeader(r.Header.Get("Idempotency-Key"))
-
-	var resp []*ReservationResponse
-	var err error
-
-	if idempotencyKey != "" {
-		result, execErr := h.idempotency.Execute(r.Context(), idempotencyKey, func() ([]byte, error) {
-			serviceResp, serviceErr := h.service.CreateReservation(r.Context(), &req, idempotencyKey, traceID)
-			if serviceErr != nil {
-				return nil, serviceErr
-			}
-			return json.Marshal(serviceResp)
-		})
-
-		if execErr != nil {
-			if execErr.Error() == "request is still being processed" {
-				h.respondError(w, http.StatusConflict, "Request is still being processed")
-				return
-			}
-			if execErr == ErrInsufficientStock || execErr == ErrInvalidQuantity {
-				h.handleServiceError(w, execErr)
-				return
-			}
-			h.logger.Error("idempotency error", zap.Error(execErr))
-			h.respondError(w, http.StatusInternalServerError, "Internal server error")
-			return
-		}
-
-		if unmarshalErr := json.Unmarshal(result, &resp); unmarshalErr != nil {
-			h.respondError(w, http.StatusInternalServerError, "Internal server error")
-			return
-		}
-	} else {
-		resp, err = h.service.CreateReservation(r.Context(), &req, "", traceID)
-		if err != nil {
-			h.handleServiceError(w, err)
-			return
-		}
+	resp, err := h.service.CreateReservation(r.Context(), &req, r.Header.Get("Idempotency-Key"), r.Header.Get("X-Trace-Id"))
+	if err != nil {
+		h.handleServiceError(w, err)
+		return
 	}
 
 	h.respondJSON(w, http.StatusCreated, resp)
@@ -182,12 +100,16 @@ func (h *Handler) ReleaseReservation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleServiceError(w http.ResponseWriter, err error) {
+	if err == ErrRequestConflict || err == ErrOrderReleased {
+		h.respondError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err == ErrInsufficientStock {
 		h.respondError(w, http.StatusConflict, "Insufficient stock")
 		return
 	}
 	if err == ErrInvalidQuantity {
-		h.respondError(w, http.StatusBadRequest, "Invalid quantity")
+		h.respondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err == ErrStockNotFound {

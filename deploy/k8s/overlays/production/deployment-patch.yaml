@@ -58,6 +58,9 @@ spec:
     spec:
       containers:
       - name: orders-service
+        env:
+        - name: ENV
+          value: "production"
         resources:
           requests:
             memory: "512Mi"
@@ -75,6 +78,27 @@ spec:
     spec:
       containers:
       - name: payments-service
+        env:
+        - name: ENV
+          value: "production"
+        - name: PAYMENT_PROVIDER
+          value: null
+          valueFrom:
+            secretKeyRef:
+              name: payments-secrets
+              key: provider
+        - name: PAYMENT_STRIPE_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: payments-secrets
+              key: stripe-secret-key
+              optional: true
+        - name: PAYMENT_STRIPE_WEBHOOK_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: payments-secrets
+              key: stripe-webhook-secret
+              optional: true
         resources:
           requests:
             memory: "256Mi"
@@ -126,6 +150,9 @@ spec:
     spec:
       containers:
       - name: api-gateway
+        env:
+        - name: ENV
+          value: "production"
         resources:
           requests:
             memory: "256Mi"

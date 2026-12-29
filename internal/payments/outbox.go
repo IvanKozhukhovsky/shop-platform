@@ -123,44 +123,19 @@ func (w *OutboxWorker) processEvents() {
 
 // publishEvent publishes a single event to Kafka
 func (w *OutboxWorker) publishEvent(ctx context.Context, event OutboxRecord) error {
-	// Extract trace_id from payload if available
-	var payloadMap map[string]interface{}
-	if err := json.Unmarshal(event.Payload, &payloadMap); err != nil {
-		w.logger.Warn("failed to unmarshal payload for trace_id extraction", zap.Error(err))
+	var payload struct {
+		TraceID string `json:"trace_id"`
 	}
-
-	traceID := ""
-	if traceIDVal, ok := payloadMap["trace_id"].(string); ok {
-		traceID = traceIDVal
-	}
-
-	// Extract aggregate_id from payload if not available
-	aggregateID := event.AggregateID.String()
-	if aggregateIDVal, ok := payloadMap["payment_id"].(string); ok {
-		aggregateID = aggregateIDVal
-	} else if aggregateIDVal, ok := payloadMap["order_id"].(string); ok {
-		aggregateID = aggregateIDVal
-	}
-
-	// Publish to Kafka
-	err := w.kafkaProducer.Publish(
-		ctx,
-		w.topic,
-		aggregateID,
-		event.EventType,
-		json.RawMessage(event.Payload),
-		traceID,
-	)
-
-	if err != nil {
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
 		return err
 	}
-
-	w.logger.Debug("published outbox event",
-		zap.Int64("event_id", event.ID),
-		zap.String("event_type", event.EventType),
-		zap.String("aggregate_id", aggregateID),
-	)
-
-	return nil
+	return w.kafkaProducer.PublishEvent(ctx, w.topic, &kafka.Event{
+		EventType:     event.EventType,
+		EventID:       event.EventID.String(),
+		AggregateID:   event.AggregateID.String(),
+		OccurredAt:    event.CreatedAt,
+		Data:          event.Payload,
+		TraceID:       payload.TraceID,
+		SchemaVersion: 1,
+	})
 }

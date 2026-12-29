@@ -155,7 +155,7 @@ echo '{"event_type":"order.created","aggregate_id":"test-123","data":{}}' | \
 
 После создания заказа должны появиться:
 - `notification-service` → `orders.events`
-- `reporting-service` → `orders.events`, `payments.events`
+- `reporting-service` → `orders.events`
 - `inventory-service` → `orders.events`
 - `orders-service` → `inventory.events`, `payments.events`
 

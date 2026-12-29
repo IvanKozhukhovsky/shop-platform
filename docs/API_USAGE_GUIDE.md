@@ -19,10 +19,7 @@
 
 ### Базовый URL
 
-Все запросы идут через API Gateway:
-```
-http://localhost:8080
-```
+Примеры используют Gateway по адресу `http://localhost:8080`. Перед запуском выполните `task secrets:init` и [подготовьте инфраструктуру и миграции](QUICK_START.md). Переменные `ORDERS_SERVICE_TOKEN` и `PAYMENTS_SERVICE_TOKEN` остаются на сервере.
 
 ### Формат запросов
 
@@ -46,9 +43,7 @@ TOKEN=$(curl -s -X POST http://localhost:8080/auth/login \
   -d '{
     "email": "user@example.com",
     "password": "password123"
-  }' | jq -r '.access_token')
-
-echo "Token: $TOKEN"
+  }' | jq -er '.access_token')
 ```
 
 ---
@@ -73,7 +68,8 @@ curl -X POST http://localhost:8080/auth/register \
 ```json
 {
   "user_id": "550e8400-e29b-41d4-a716-446655440000",
-  "email": "user@example.com"
+  "email": "user@example.com",
+  "role": "user"
 }
 ```
 
@@ -149,7 +145,8 @@ curl -X GET http://localhost:8080/auth/me \
 ```json
 {
   "user_id": "550e8400-e29b-41d4-a716-446655440000",
-  "email": "user@example.com"
+  "email": "user@example.com",
+  "role": "user"
 }
 ```
 
@@ -157,7 +154,7 @@ curl -X GET http://localhost:8080/auth/me \
 
 ## Каталог товаров
 
-Все endpoints требуют JWT токен.
+Для всех запросов нужен JWT.
 
 ### POST /api/v1/products
 
@@ -192,8 +189,8 @@ curl -X POST http://localhost:8080/api/v1/products \
 **Параметры:**
 - `sku` (string, обязательный) - Уникальный артикул товара
 - `name` (string, обязательный) - Название товара
-- `price_cents` (int, обязательный) - Цена в центах (неотрицательное число)
-- `enabled` (bool, опциональный) - Доступен ли товар для продажи (по умолчанию `true`)
+- `price_cents` (int, обязательный) - Цена в минимальных единицах валюты каталога (неотрицательное число)
+- `enabled` (bool, опциональный) - Доступен ли товар для продажи (по умолчанию `false`)
 
 **Ошибки:**
 - `400` - Неверный формат запроса
@@ -332,7 +329,7 @@ curl -X DELETE "http://localhost:8080/api/v1/products/$PRODUCT_ID" \
 
 ## Управление инвентарем
 
-Все endpoints требуют JWT токен.
+Для всех запросов нужен JWT.
 
 ### POST /api/v1/stocks/adjust
 
@@ -386,13 +383,13 @@ curl -X POST http://localhost:8080/api/v1/stocks/adjust \
 
 **Ошибки:**
 - `400` - Неверный формат запроса
-- `400` - Неверное количество (delta = 0 или приведет к отрицательному остатку)
+- `409` - Повтор ключа с другим запросом. Один ключ действует 24 часа.
 
 ---
 
 ### POST /api/v1/reservations
 
-Создание резервации товара для заказа.
+При обычной покупке Inventory создаёт резерв по событию `order.created`. Этот метод позволяет отдельно проверить резервирование. Для одного заказа сохранится одно решение по всем позициям.
 
 **Запрос:**
 ```bash
@@ -434,7 +431,7 @@ curl -X POST http://localhost:8080/api/v1/reservations \
 
 **Ошибки:**
 - `400` - Неверный формат запроса
-- `409` - Недостаточно товара на складе
+- `409` - Недостаточно товара, заказ отменён или содержимое повторного запроса отличается
 
 ---
 
@@ -458,488 +455,157 @@ curl -X DELETE "http://localhost:8080/api/v1/reservations/$RESERVATION_ID" \
 
 ## Заказы
 
-Все endpoints требуют JWT токен.
+Запросы идут через Gateway с `Authorization: Bearer <JWT>`. Заказ может читать и отменять только его владелец. Gateway определяет пользователя по JWT и сам передаёт служебные заголовки.
 
 ### POST /api/v1/orders
 
-Создание нового заказа.
+Создайте товар и пополните склад по [примеру](QUICK_START.md). В `PRODUCT_ID` сохраните UUID товара. В этом запросе `pm_checkout` служит примером для эмулятора. При оплате через Stripe замените его идентификатором PaymentMethod, полученным в клиентском приложении.
 
-**Запрос:**
 ```bash
-curl -X POST http://localhost:8080/api/v1/orders \
+PAYMENT_METHOD=pm_checkout
+CHECKOUT_KEY=$(openssl rand -hex 16)
+ORDER_ID=$(curl -fsS http://localhost:8080/api/v1/orders \
   -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: $CHECKOUT_KEY" \
   -H "Content-Type: application/json" \
-  -d '{
-    "items": [
-      {
-        "product_id": "550e8400-e29b-41d4-a716-446655440000",
-        "qty": 1
-      }
-    ]
-  }'
+  -d "$(jq -nc --arg id "$PRODUCT_ID" --arg pm "$PAYMENT_METHOD" \
+    '{items:[{product_id:$id,qty:1}],currency:"USD",payment_method:$pm}')" \
+  | jq -er '.id')
 ```
 
-**Параметры:**
-- `items` (array, обязательный) - Список товаров:
-  - `product_id` (UUID) - ID товара
-  - `qty` (int) - Количество
+- `items` содержит хотя бы одну позицию. Передайте каждый UUID товара один раз с положительным целым `qty`.
+- Orders получает цены из каталога и рассчитывает положительную сумму `total_cents`. Не передавайте сумму, владельца или статус заказа.
+- `currency` можно опустить. Если поле передано, оно должно совпадать с `ORDERS_CURRENCY`, по умолчанию `USD`. Пересчёта валют нет.
+- `payment_method` можно опустить при использовании `mock`. Для Stripe нужен токен `pm_…`. Номер карты и CVC в эти запросы не включайте.
 
-**Ответ (201 Created):**
+Пример ответа `201 Created` для товара стоимостью 12,50 USD.
+
 ```json
 {
   "id": "660e8400-e29b-41d4-a716-446655440001",
   "user_id": "880e8400-e29b-41d4-a716-446655440003",
   "status": "pending",
-  "total_cents": 99900,
+  "total_cents": 1250,
+  "currency": "USD",
+  "cancellation_pending": false,
   "items": [
-    {
-      "product_id": "550e8400-e29b-41d4-a716-446655440000",
-      "qty": 1,
-      "price_cents": 99900
-    }
+    {"product_id": "550e8400-e29b-41d4-a716-446655440000", "qty": 1, "price_cents": 1250}
   ],
-  "created_at": "2024-11-06T12:00:00Z",
-  "updated_at": "2024-11-06T12:00:00Z"
+  "created_at": "2026-01-15T10:00:00Z",
+  "updated_at": "2026-01-15T10:00:00Z"
 }
 ```
 
-**Примечание:** При создании заказа автоматически:
-1. Проверяется наличие товара в каталоге
-2. Рассчитывается итоговая сумма
-3. Создается событие `order.created` в Kafka
-4. Inventory service резервирует товар
-5. Payment service авторизует платеж
+`201` подтверждает создание заказа. Резерв, авторизация и списание выполняются асинхронно. `400` означает некорректное тело, список позиций, валюту или формат токена.
 
-**Ошибки:**
-- `400` - Заказ должен содержать хотя бы один товар
-- `500` - Ошибка при создании заказа
-
----
+Для повтора после тайм-аута сохраните `CHECKOUT_KEY` и отправьте тот же запрос с тем же заголовком `Idempotency-Key` (до 255 байт). Для этого покупателя Orders вернёт уже созданный заказ. Изменение состава корзины, валюты или способа оплаты при том же ключе вернёт `409`. Для новой покупки создайте новый ключ. Без заголовка каждый POST создаёт новый заказ. Ключи внутренних платёжных команд формирует сам Orders.
 
 ### GET /api/v1/orders/{id}
 
-Получение заказа по ID.
-
-**Запрос:**
 ```bash
-ORDER_ID="660e8400-e29b-41d4-a716-446655440001"
-curl -X GET "http://localhost:8080/api/v1/orders/$ORDER_ID" \
-  -H "Authorization: Bearer $TOKEN"
+curl -fsS "http://localhost:8080/api/v1/orders/$ORDER_ID" \
+  -H "Authorization: Bearer $TOKEN" \
+  | jq '{id,status,total_cents,currency,payment_status,latest_payment_id,cancellation_pending}'
 ```
 
-**Ответ (200 OK):**
-```json
-{
-  "id": "660e8400-e29b-41d4-a716-446655440001",
-  "user_id": "880e8400-e29b-41d4-a716-446655440003",
-  "status": "confirmed",
-  "total_cents": 99900,
-  "items": [
-    {
-      "product_id": "550e8400-e29b-41d4-a716-446655440000",
-      "qty": 1,
-      "price_cents": 99900
-    }
-  ],
-  "created_at": "2024-11-06T12:00:00Z",
-  "updated_at": "2024-11-06T12:05:00Z"
-}
-```
+При `200` проверьте `status`. Для отсутствующего или чужого заказа сервис возвращает `404`.
 
-**Статусы заказа:**
-- `pending` - Ожидает обработки
-- `confirmed` - Подтвержден
-- `cancelled` - Отменен
-- `failed` - Ошибка при обработке
+| Статус заказа | Что означает |
+| --- | --- |
+| `pending` | Ожидается резерв, оплата или действие покупателя. |
+| `confirmed` | Заказ оплачен. |
+| `failed` | Резерв или оплата завершились отказом. |
+| `cancelled` | Отмена завершена, при необходимости авторизация снята или деньги возвращены. |
 
-**Ошибки:**
-- `404` - Заказ не найден
-
----
+После начала оплаты доступны `latest_payment_id` и `payment_status`. Для незавершённой отмены дополнительно выставляется `cancellation_pending=true`. Пока он установлен, прежний статус заказа сохраняется.
 
 ### POST /api/v1/orders/{id}/cancel
 
-Отмена заказа.
-
-**Запрос:**
 ```bash
-ORDER_ID="660e8400-e29b-41d4-a716-446655440001"
-curl -X POST "http://localhost:8080/api/v1/orders/$ORDER_ID/cancel" \
+curl -i -X POST "http://localhost:8080/api/v1/orders/$ORDER_ID/cancel" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-**Ответ (204 No Content)**
+До начала оплаты заказ отменяется сразу. Для авторизованного платежа Orders снимает авторизацию, после списания запрашивает полный возврат. Если списание опередило отмену, Orders также запрашивает возврат.
 
-**Ошибки:**
-- `404` - Заказ не найден
-
----
+| Ответ | Действие клиента |
+| --- | --- |
+| `204` | Отмена завершена. Повторная отмена того же отменённого заказа также возвращает `204`. |
+| `202` | Запрос принят. Дождитесь результата через GET заказа. |
+| `404` | Заказ не найден или принадлежит другому пользователю. |
+| `409` | Отмена отклонена. Проверьте текущее состояние заказа. |
+| `503` | Результат операции неизвестен. Orders сохраняет команду для повтора. Проверьте тот же заказ позже. |
 
 ## Платежи
 
-Все endpoints требуют JWT токен.
+Оформляйте оплату и возврат через Orders. Прямые команды `authorize`, `capture`, `void` и `refund` закрыты на Gateway, в том числе под префиксом `/payments`. Единственный входящий маршрут Payments на Gateway — `POST /api/v1/payments/webhooks/stripe`. Он предназначен для подписанных сообщений Stripe.
 
-### POST /api/v1/payments/authorize
+| `payment_status` заказа | Значение |
+| --- | --- |
+| `pending`, `processing` | Начата авторизация или ожидается ответ провайдера. |
+| `requires_action` | Требуется подтверждение покупателя. |
+| `authorized`, `capturing` | Средства зарезервированы или сервис ожидает итог списания. |
+| `captured` | Средства списаны. |
+| `void_pending`, `refund_pending` | Ожидается снятие авторизации или возврат. |
+| `voided`, `refunded` | Авторизация снята или деньги возвращены. |
+| `failed` | Оплата отклонена. |
 
-Авторизация платежа (резервирование средств).
+При `requires_action` GET заказа может вернуть владельцу `client_secret` или `next_action_url`. Пример выше скрывает эти поля из вывода. Используйте их в клиентской интеграции для подтверждения платежа. После возврата покупателя снова запросите заказ. Признак успешной оплаты — `status=confirmed`. Не сохраняйте токены и секреты в журналах.
 
-**Запрос:**
-```bash
-curl -X POST http://localhost:8080/api/v1/payments/authorize \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: unique-key-789" \
-  -d '{
-    "order_id": "660e8400-e29b-41d4-a716-446655440001",
-    "amount_cents": 99900
-  }'
-```
-
-**Параметры:**
-- `order_id` (UUID, обязательный) - ID заказа
-- `amount_cents` (int, обязательный) - Сумма в центах (должна быть > 0)
-
-**Ответ (200 OK):**
-```json
-{
-  "payment_id": "990e8400-e29b-41d4-a716-446655440004",
-  "order_id": "660e8400-e29b-41d4-a716-446655440001",
-  "amount_cents": 99900,
-  "status": "authorized",
-  "created_at": "2024-11-06T12:00:00Z"
-}
-```
-
-**Ошибки:**
-- `400` - Неверный формат запроса
-- `402` - Ошибка авторизации платежа (PSP отклонил)
-- `404` - Платеж не найден
-
----
-
-### POST /api/v1/payments/capture
-
-Захват платежа (списание средств).
-
-**Запрос:**
-```bash
-curl -X POST http://localhost:8080/api/v1/payments/capture \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: unique-key-101" \
-  -d '{
-    "payment_id": "990e8400-e29b-41d4-a716-446655440004"
-  }'
-```
-
-**Параметры:**
-- `payment_id` (UUID, обязательный) - ID платежа
-
-**Ответ (200 OK):**
-```json
-{
-  "payment_id": "990e8400-e29b-41d4-a716-446655440004",
-  "order_id": "660e8400-e29b-41d4-a716-446655440001",
-  "amount_cents": 99900,
-  "status": "captured",
-  "created_at": "2024-11-06T12:00:00Z",
-  "updated_at": "2024-11-06T12:05:00Z"
-}
-```
-
-**Ошибки:**
-- `400` - Платеж должен быть авторизован для захвата
-- `402` - Ошибка захвата платежа (PSP отклонил)
-- `404` - Платеж не найден
-
----
-
-### POST /api/v1/payments/refund
-
-Возврат платежа.
-
-**Запрос:**
-```bash
-curl -X POST http://localhost:8080/api/v1/payments/refund \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: unique-key-102" \
-  -d '{
-    "payment_id": "990e8400-e29b-41d4-a716-446655440004"
-  }'
-```
-
-**Параметры:**
-- `payment_id` (UUID, обязательный) - ID платежа
-
-**Ответ (200 OK):**
-```json
-{
-  "payment_id": "990e8400-e29b-41d4-a716-446655440004",
-  "order_id": "660e8400-e29b-41d4-a716-446655440001",
-  "amount_cents": 99900,
-  "status": "refunded",
-  "created_at": "2024-11-06T12:00:00Z",
-  "updated_at": "2024-11-06T12:10:00Z"
-}
-```
-
-**Ошибки:**
-- `400` - Платеж должен быть захвачен для возврата
-- `402` - Ошибка возврата платежа (PSP отклонил)
-- `404` - Платеж не найден
-
-**Статусы платежа:**
-- `authorized` - Авторизован (средства зарезервированы)
-- `captured` - Захвачен (средства списаны)
-- `refunded` - Возвращен
-
----
+Настройка адаптеров, повторов и [внутренний API Payments](../cmd/payments-service/README.md) описаны отдельно.
 
 ## Отчеты
 
-Все endpoints требуют JWT токен.
+Оба запроса требуют JWT. Необязательный параметр `currency` выбирает одну валюту, по умолчанию `ORDERS_CURRENCY` или USD. Отчёты обновляются после доставки событий через Kafka.
 
 ### GET /api/v1/reports/sales
 
-Отчет по продажам за период.
-
-**Запрос:**
 ```bash
-curl -X GET "http://localhost:8080/api/v1/reports/sales?from=2024-11-01&to=2024-11-30" \
+curl -fsS "http://localhost:8080/api/v1/reports/sales?from=2026-01-15&to=2026-01-15&currency=USD" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-**Параметры запроса:**
-- `from` (string, обязательный) - Начальная дата в формате `YYYY-MM-DD`
-- `to` (string, обязательный) - Конечная дата в формате `YYYY-MM-DD`
-- Период не может превышать 365 дней
+`from` и `to` обязательны, формат `YYYY-MM-DD`. Даты включены в диапазон, разница между ними не должна превышать 365 дней. Продажа учитывается по дате подтверждения в UTC. Отмена уменьшает выручку за исходную дату продажи.
 
-**Ответ (200 OK):**
 ```json
 {
-  "from": "2024-11-01T00:00:00Z",
-  "to": "2024-11-30T23:59:59Z",
-  "total_orders": 150,
-  "total_revenue_cents": 14985000,
-  "average_order_value_cents": 99900
+  "currency": "USD",
+  "from": "2026-01-15T00:00:00Z",
+  "to": "2026-01-15T00:00:00Z",
+  "daily_sales": [
+    {"date": "2026-01-15T00:00:00Z", "amount_cents": 1250, "order_count": 1}
+  ],
+  "total_amount_cents": 1250,
+  "total_orders": 1
 }
 ```
-
-**Ошибки:**
-- `400` - Неверный формат даты или период превышает 365 дней
-
----
 
 ### GET /api/v1/reports/orders/by-status
 
-Отчет по заказам по статусам.
-
-**Запрос:**
 ```bash
-curl -X GET "http://localhost:8080/api/v1/reports/orders/by-status" \
+curl -fsS "http://localhost:8080/api/v1/reports/orders/by-status?currency=USD" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-**Ответ (200 OK):**
-```json
-{
-  "pending": 10,
-  "confirmed": 120,
-  "cancelled": 15,
-  "failed": 5
-}
-```
-
----
+Поле `currency` содержит валюту отчёта. Каждый элемент массива `orders_by_status` содержит `status`, `count`, `total_amount_cents` и `updated_at`. При неверной валюте или диапазоне дат отчёт вернёт `400`.
 
 ## Утилиты
 
-### Полный пример: создание заказа от начала до конца
-
-```bash
-# 1. Регистрация и получение токена
-TOKEN=$(curl -s -X POST http://localhost:8080/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "user@example.com",
-    "password": "password123"
-  }' | jq -r '.access_token')
-
-# 2. Создание товара
-PRODUCT_RESPONSE=$(curl -s -X POST http://localhost:8080/api/v1/products \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "sku": "LAPTOP-001",
-    "name": "Ноутбук",
-    "price_cents": 99900,
-    "enabled": true
-  }')
-
-PRODUCT_ID=$(echo $PRODUCT_RESPONSE | jq -r '.id')
-echo "Создан товар: $PRODUCT_ID"
-
-# 3. Пополнение склада
-curl -X POST http://localhost:8080/api/v1/stocks/adjust \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: stock-$(date +%s)" \
-  -d "{
-    \"product_id\": \"$PRODUCT_ID\",
-    \"delta\": 100
-  }"
-
-# 4. Создание заказа
-ORDER_RESPONSE=$(curl -s -X POST http://localhost:8080/api/v1/orders \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"items\": [
-      {
-        \"product_id\": \"$PRODUCT_ID\",
-        \"qty\": 1
-      }
-    ]
-  }")
-
-ORDER_ID=$(echo $ORDER_RESPONSE | jq -r '.id')
-echo "Создан заказ: $ORDER_ID"
-
-# 5. Проверка статуса заказа
-sleep 5
-curl -s -X GET "http://localhost:8080/api/v1/orders/$ORDER_ID" \
-  -H "Authorization: Bearer $TOKEN" | jq '.status'
-```
-
----
-
-### Очистка данных (для тестирования)
-
-**Внимание:** Эти команды удаляют данные напрямую из БД. Используйте только для разработки!
-
-```bash
-# Подключение к БД
-PGPASSWORD=postgres psql -h localhost -p 5433 -U postgres -d shop
-
-# Очистка всех таблиц (в psql)
-TRUNCATE TABLE orders.order_items, orders.orders, orders.outbox CASCADE;
-TRUNCATE TABLE payments.payments CASCADE;
-TRUNCATE TABLE inventory.reservations, inventory.stocks CASCADE;
-TRUNCATE TABLE catalog.products, catalog.outbox CASCADE;
-TRUNCATE TABLE notifications.notifications CASCADE;
-TRUNCATE TABLE reporting.sales_events CASCADE;
-```
-
----
-
-### Скрипт для быстрого тестирования
-
-Создайте файл `test-api.sh`:
-
-```bash
-#!/bin/bash
-
-BASE_URL="http://localhost:8080"
-
-# Получение токена
-echo "1. Получение токена..."
-TOKEN=$(curl -s -X POST "$BASE_URL/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"email": "user@example.com", "password": "password123"}' \
-  | jq -r '.access_token')
-
-if [ "$TOKEN" == "null" ] || [ -z "$TOKEN" ]; then
-  echo "Ошибка: не удалось получить токен"
-  exit 1
-fi
-
-echo "✓ Токен получен"
-
-# Создание товара
-echo "2. Создание товара..."
-PRODUCT=$(curl -s -X POST "$BASE_URL/api/v1/products" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "sku": "TEST-001",
-    "name": "Тестовый товар",
-    "price_cents": 10000,
-    "enabled": true
-  }')
-
-PRODUCT_ID=$(echo $PRODUCT | jq -r '.id')
-echo "✓ Товар создан: $PRODUCT_ID"
-
-# Пополнение склада
-echo "3. Пополнение склада..."
-curl -s -X POST "$BASE_URL/api/v1/stocks/adjust" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: test-$(date +%s)" \
-  -d "{\"product_id\": \"$PRODUCT_ID\", \"delta\": 50}" > /dev/null
-echo "✓ Склад пополнен"
-
-# Создание заказа
-echo "4. Создание заказа..."
-ORDER=$(curl -s -X POST "$BASE_URL/api/v1/orders" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"items\": [{\"product_id\": \"$PRODUCT_ID\", \"qty\": 1}]}")
-
-ORDER_ID=$(echo $ORDER | jq -r '.id')
-echo "✓ Заказ создан: $ORDER_ID"
-
-# Проверка статуса
-echo "5. Проверка статуса заказа..."
-sleep 3
-STATUS=$(curl -s -X GET "$BASE_URL/api/v1/orders/$ORDER_ID" \
-  -H "Authorization: Bearer $TOKEN" | jq -r '.status')
-echo "✓ Статус заказа: $STATUS"
-
-echo ""
-echo "Готово! Заказ $ORDER_ID имеет статус $STATUS"
-```
-
-Запуск:
-```bash
-chmod +x test-api.sh
-./test-api.sh
-```
-
----
+- [Полный пример](QUICK_START.md) включает регистрацию, создание товара, пополнение склада, оплату и отмену заказа.
+- `./scripts/test-api.sh` проверяет создание товара и заказа в локальном режиме `mock`. Для проверки итогового статуса используйте GET заказа.
+- `task test:integration` запускает интеграционные тесты. Для временной PostgreSQL нужен Docker.
 
 ## Коды ошибок
 
-- `400 Bad Request` - Неверный формат запроса
-- `401 Unauthorized` - Требуется аутентификация
-- `402 Payment Required` - Ошибка платежа (PSP отклонил)
-- `404 Not Found` - Ресурс не найден
-- `409 Conflict` - Конфликт (например, товар с таким SKU уже существует)
-- `500 Internal Server Error` - Внутренняя ошибка сервера
+- `400 Bad Request` — проверьте тело и параметры запроса.
+- `401 Unauthorized` — нужен действующий JWT. Если у пользователя доступен каталог, а все заказы возвращают `401`, проверьте совпадение `ORDERS_SERVICE_TOKEN` в Gateway и Orders.
+- `404 Not Found` — нет ресурса или доступа к заказу.
+- `409 Conflict` — конфликт состояния, ключа или уникального идентификатора.
+- `429 Too Many Requests` — превышен лимит запросов Gateway.
+- `500 Internal Server Error`, `502 Bad Gateway`, `503 Service Unavailable` — проверьте готовность сервисов и их зависимости.
 
----
+## Диагностика
 
-## Дополнительные заголовки
+В локальном запуске `task all:logs` показывает журналы сервисов. `GET /health` проверяет процесс, а `GET /ready` на Orders и Payments также проверяет доступ к PostgreSQL и Kafka. Если заказ остаётся в `pending`, проверьте `payment_status`, состояние провайдера и [очередь необработанных событий](EVENT_CONTRACTS.md#повторная-доставка-и-dlq).
 
-- `Idempotency-Key` - Ключ идемпотентности для предотвращения дублирования операций (для payments и inventory)
-- `X-Trace-Id` - ID трейса для отслеживания запроса (опционально)
-
----
-
-## Мониторинг
-
-- **Prometheus метрики**: http://localhost:9090
-- **Grafana дашборды**: http://localhost:3000
-- **Jaeger трейсы**: http://localhost:16686
-
----
-
-## Поддержка
-
-При возникновении проблем проверьте:
-1. Логи сервисов: `docker logs <service-name>`
-2. Метрики в Prometheus
-3. Трейсы в Jaeger
-4. Статус сервисов: `curl http://localhost:8080/health`
-
+[Prometheus](http://localhost:9090) · [Grafana](http://localhost:3000) · [Jaeger](http://localhost:16686)

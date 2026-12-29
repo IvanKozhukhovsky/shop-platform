@@ -18,14 +18,28 @@ const (
 
 // Order represents an order entity
 type Order struct {
-	ID              uuid.UUID
-	UserID          uuid.UUID
-	Status          OrderStatus
-	TotalCents      int
-	LatestPaymentID uuid.UUID // from authorize; used for capture/refund
-	Items           []OrderItem
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID         uuid.UUID
+	UserID     uuid.UUID
+	TotalCents int
+	Currency   string
+	orderState
+	Items     []OrderItem
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// orderState is persisted under a row lock together with any resulting order event.
+type orderState struct {
+	Status              OrderStatus
+	LatestPaymentID     uuid.UUID
+	PaymentStatus       string
+	paymentMethod       string
+	clientSecret        string
+	nextActionURL       string
+	CancellationPending bool
+	cancellationAttempt int
+	command             string
+	reason              string // only for the current status event
 }
 
 // OrderItem represents an item in an order
@@ -39,6 +53,7 @@ type OrderItem struct {
 // OutboxRecord represents a record in the outbox table
 type OutboxRecord struct {
 	ID          int64
+	EventID     uuid.UUID
 	Aggregate   string
 	EventType   string
 	Payload     []byte
@@ -48,7 +63,10 @@ type OutboxRecord struct {
 
 // CreateOrderRequest represents a request to create an order
 type CreateOrderRequest struct {
-	Items []OrderItemRequest `json:"items"`
+	IdempotencyKey string             `json:"-"`
+	Currency       string             `json:"currency,omitempty"`
+	PaymentMethod  string             `json:"payment_method,omitempty"`
+	Items          []OrderItemRequest `json:"items"`
 }
 
 // OrderItemRequest represents a single item in order creation request
@@ -59,14 +77,19 @@ type OrderItemRequest struct {
 
 // OrderResponse represents the response for order operations
 type OrderResponse struct {
-	ID              uuid.UUID           `json:"id"`
-	UserID          uuid.UUID           `json:"user_id"`
-	Status          string              `json:"status"`
-	TotalCents      int                 `json:"total_cents"`
-	LatestPaymentID uuid.UUID           `json:"latest_payment_id,omitempty"`
-	Items           []OrderItemResponse `json:"items"`
-	CreatedAt       time.Time           `json:"created_at"`
-	UpdatedAt       time.Time           `json:"updated_at"`
+	ID                  uuid.UUID           `json:"id"`
+	UserID              uuid.UUID           `json:"user_id"`
+	Status              string              `json:"status"`
+	TotalCents          int                 `json:"total_cents"`
+	Currency            string              `json:"currency"`
+	PaymentStatus       string              `json:"payment_status,omitempty"`
+	CancellationPending bool                `json:"cancellation_pending"`
+	ClientSecret        string              `json:"client_secret,omitempty"`
+	NextActionURL       string              `json:"next_action_url,omitempty"`
+	LatestPaymentID     uuid.UUID           `json:"latest_payment_id,omitzero"`
+	Items               []OrderItemResponse `json:"items"`
+	CreatedAt           time.Time           `json:"created_at"`
+	UpdatedAt           time.Time           `json:"updated_at"`
 }
 
 // OrderItemResponse represents a single item in order response
@@ -92,14 +115,21 @@ func (o *Order) ToResponse() OrderResponse {
 		}
 	}
 
-	return OrderResponse{
-		ID:              o.ID,
-		UserID:          o.UserID,
-		Status:          string(o.Status),
-		TotalCents:      o.TotalCents,
-		LatestPaymentID: o.LatestPaymentID,
-		Items:           items,
-		CreatedAt:       o.CreatedAt,
-		UpdatedAt:       o.UpdatedAt,
+	resp := OrderResponse{
+		ID:                  o.ID,
+		UserID:              o.UserID,
+		Status:              string(o.Status),
+		TotalCents:          o.TotalCents,
+		Currency:            o.Currency,
+		PaymentStatus:       o.PaymentStatus,
+		CancellationPending: o.CancellationPending,
+		LatestPaymentID:     o.LatestPaymentID,
+		Items:               items,
+		CreatedAt:           o.CreatedAt,
+		UpdatedAt:           o.UpdatedAt,
 	}
+	if o.Status == OrderStatusPending && !o.CancellationPending && o.PaymentStatus == "requires_action" {
+		resp.ClientSecret, resp.NextActionURL = o.clientSecret, o.nextActionURL
+	}
+	return resp
 }

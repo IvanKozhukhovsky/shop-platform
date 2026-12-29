@@ -3,15 +3,17 @@ package gateway
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 type Config struct {
-	Port           string
-	JWTSecret      string
-	LogLevel       string
-	RateLimitRPS   int
-	RateLimitBurst int
-	Services       ServiceEndpoints
+	Port               string
+	JWTSecret          string
+	OrdersServiceToken string
+	LogLevel           string
+	RateLimitRPS       int
+	RateLimitBurst     int
+	Services           ServiceEndpoints
 }
 
 type ServiceEndpoints struct {
@@ -55,10 +57,15 @@ func LoadConfig() *Config {
 		jwtSecret = defaultJWTSecret
 	}
 
+	ordersToken := strings.TrimSpace(os.Getenv("ORDERS_SERVICE_TOKEN"))
+
 	// Validate secrets in production
 	if env == "production" {
-		if jwtSecret == "" || jwtSecret == defaultJWTSecret {
+		if strings.TrimSpace(jwtSecret) == "" || jwtSecret == defaultJWTSecret {
 			panic("JWT_SECRET must be set to a secure value in production")
+		}
+		if ordersToken == "" {
+			panic("ORDERS_SERVICE_TOKEN must be set in production")
 		}
 	}
 
@@ -82,11 +89,12 @@ func LoadConfig() *Config {
 	}
 
 	return &Config{
-		Port:           port,
-		JWTSecret:      jwtSecret,
-		LogLevel:       logLevel,
-		RateLimitRPS:   rateLimitRPS,
-		RateLimitBurst: rateLimitBurst,
+		Port:               port,
+		JWTSecret:          jwtSecret,
+		OrdersServiceToken: ordersToken,
+		LogLevel:           logLevel,
+		RateLimitRPS:       rateLimitRPS,
+		RateLimitBurst:     rateLimitBurst,
 		Services: ServiceEndpoints{
 			Auth:          getEnvOrDefault("AUTH_SERVICE_URL", defaultAuthEndpoint),
 			Catalog:       getEnvOrDefault("CATALOG_SERVICE_URL", defaultCatalogEndpoint),

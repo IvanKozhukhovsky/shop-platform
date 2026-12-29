@@ -1,8 +1,13 @@
 package orders
 
 import (
+	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -29,12 +34,43 @@ func NewHandler(service *Service, logger *zap.Logger, metrics *Metrics) *Handler
 }
 
 // RegisterRoutes registers order routes
-func (h *Handler) RegisterRoutes(r chi.Router) {
+func (h *Handler) RegisterRoutes(r chi.Router, token string) {
 	r.Route("/api/v1/orders", func(r chi.Router) {
+		r.Use(h.authenticate(token))
 		r.Post("/", h.CreateOrder)
 		r.Get("/{id}", h.GetOrder)
 		r.Post("/{id}/cancel", h.CancelOrder)
 	})
+}
+
+type ownerKey struct{}
+
+// Only the authenticated gateway can assert user identity.
+func (h *Handler) authenticate(token string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			if token == "" || len(r.Header.Values("X-Service-Token")) != 1 ||
+				subtle.ConstantTimeCompare([]byte(token), []byte(r.Header.Get("X-Service-Token"))) != 1 {
+				h.respondError(w, http.StatusUnauthorized, "gateway authentication required")
+				return
+			}
+			id, err := uuid.Parse(r.Header.Get("X-User-ID"))
+			if len(r.Header.Values("X-User-ID")) != 1 || err != nil || id == uuid.Nil {
+				h.respondError(w, http.StatusUnauthorized, "valid user identity required")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ownerKey{}, id)))
+		})
+	}
+}
+
+func owner(r *http.Request) uuid.UUID {
+	id, ok := r.Context().Value(ownerKey{}).(uuid.UUID)
+	if !ok {
+		return uuid.Nil
+	}
+	return id
 }
 
 // CreateOrder handles POST /api/v1/orders
@@ -44,31 +80,30 @@ func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 		h.metrics.RecordLatency(time.Since(start))
 	}()
 
-	// Extract user ID from context (set by gateway/auth middleware)
-	userIDStr := r.Header.Get("X-User-ID")
-	if userIDStr == "" {
-		h.respondError(w, http.StatusUnauthorized, "user ID not found")
-		return
-	}
-
-	userID, err := uuid.Parse(userIDStr)
-	if err != nil {
-		h.respondError(w, http.StatusBadRequest, "invalid user ID")
-		return
-	}
-
 	var req CreateOrderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
 		h.respondError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	if len(req.Items) == 0 {
-		h.respondError(w, http.StatusBadRequest, "order must have at least one item")
+	if keys := r.Header.Values("Idempotency-Key"); len(keys) != 0 {
+		if len(keys) != 1 || len(keys[0]) > 255 || strings.TrimSpace(keys[0]) == "" {
+			h.respondError(w, http.StatusBadRequest, "invalid idempotency key")
+			return
+		}
+		req.IdempotencyKey = keys[0]
+	}
+	order, err := h.service.CreateOrder(r.Context(), owner(r), &req)
+	if errors.Is(err, ErrCheckoutConflict) {
+		h.respondError(w, http.StatusConflict, ErrCheckoutConflict.Error())
 		return
 	}
-
-	order, err := h.service.CreateOrder(r.Context(), userID, &req)
+	if errors.Is(err, ErrInvalidOrder) {
+		h.respondError(w, http.StatusBadRequest, ErrInvalidOrder.Error())
+		return
+	}
 	if err != nil {
 		h.logger.Error("failed to create order", zap.Error(err))
 		h.respondError(w, http.StatusInternalServerError, "failed to create order")
@@ -92,7 +127,7 @@ func (h *Handler) GetOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	order, err := h.service.GetOrder(r.Context(), orderID)
+	order, err := h.service.GetOrder(r.Context(), orderID, owner(r))
 	if err != nil {
 		if err == ErrOrderNotFound {
 			h.respondError(w, http.StatusNotFound, "order not found")
@@ -120,17 +155,22 @@ func (h *Handler) CancelOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.CancelOrder(r.Context(), orderID); err != nil {
-		if err == ErrOrderNotFound {
-			h.respondError(w, http.StatusNotFound, "order not found")
-			return
-		}
+	err = h.service.CancelOrder(r.Context(), orderID, owner(r))
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, ErrCancellationPending):
+		w.WriteHeader(http.StatusAccepted)
+	case errors.Is(err, ErrOrderNotFound):
+		h.respondError(w, http.StatusNotFound, "order not found")
+	case errors.Is(err, ErrCancellationDeclined):
+		h.respondError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrPaymentUnavailable):
+		h.respondError(w, http.StatusServiceUnavailable, err.Error())
+	default:
 		h.logger.Error("failed to cancel order", zap.Error(err))
 		h.respondError(w, http.StatusInternalServerError, "failed to cancel order")
-		return
 	}
-
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) respondJSON(w http.ResponseWriter, status int, data interface{}) {

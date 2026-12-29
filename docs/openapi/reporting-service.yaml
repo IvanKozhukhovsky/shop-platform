@@ -13,11 +13,12 @@ paths:
   /api/v1/reports/sales:
     get:
       summary: Get sales report
-      description: Returns daily sales aggregated by date for a given date range
+      description: Returns confirmed net sales by UTC date in one currency. Cancellations reverse sales on the original confirmation date.
       operationId: getSalesReport
       tags:
         - Reports
       parameters:
+        - $ref: '#/components/parameters/Currency'
         - name: from
           in: query
           required: true
@@ -42,7 +43,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/SalesReportResponse'
         '400':
-          description: Bad request (invalid date format or range)
+          description: Invalid currency, date format or date range
           content:
             application/json:
               schema:
@@ -59,6 +60,8 @@ paths:
       summary: Get orders by status
       description: Returns aggregated counts and totals for orders grouped by status
       operationId: getOrdersByStatus
+      parameters:
+        - $ref: '#/components/parameters/Currency'
       tags:
         - Reports
       responses:
@@ -68,6 +71,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrdersByStatusResponse'
+        '400':
+          description: Invalid currency code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           description: Internal server error
           content:
@@ -82,17 +91,30 @@ paths:
     $ref: '#/paths/~1api~1v1~1reports~1orders~1by-status'
 
 components:
+  parameters:
+    Currency:
+      name: currency
+      in: query
+      description: Three-letter currency code. Defaults to ORDERS_CURRENCY or USD.
+      schema:
+        type: string
+        pattern: '^[a-zA-Z]{3}$'
+        example: USD
   schemas:
     SalesReportResponse:
       type: object
       properties:
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: USD
         from:
           type: string
-          format: date
+          format: date-time
           description: Start date of the report period
         to:
           type: string
-          format: date
+          format: date-time
           description: End date of the report period
         daily_sales:
           type: array
@@ -111,7 +133,7 @@ components:
       properties:
         date:
           type: string
-          format: date
+          format: date-time
           description: Date of sales
         amount_cents:
           type: integer
@@ -124,6 +146,10 @@ components:
     OrdersByStatusResponse:
       type: object
       properties:
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: USD
         orders_by_status:
           type: array
           items:

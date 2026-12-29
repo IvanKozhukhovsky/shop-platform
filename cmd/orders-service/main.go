@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -41,6 +42,9 @@ const (
 
 func main() {
 	cfg := loadConfig()
+	if err := cfg.validate(); err != nil {
+		panic(err)
+	}
 
 	log, err := logger.New(cfg.LogLevel)
 	if err != nil {
@@ -112,10 +116,10 @@ func main() {
 	metrics := orders.NewMetrics()
 
 	// Initialize HTTP clients
-	paymentClient := orders.NewHTTPPaymentClient(cfg.PaymentServiceURL, log)
+	paymentClient := orders.NewHTTPPaymentClient(cfg.PaymentServiceURL, cfg.PaymentsToken, log)
 	catalogClient := orders.NewHTTPCatalogClient(cfg.CatalogServiceURL, log)
 
-	service := orders.NewService(repo, log, metrics, paymentClient, catalogClient)
+	service := orders.NewService(repo, log, metrics, paymentClient, catalogClient, cfg.Currency)
 	handler := orders.NewHandler(service, log, metrics)
 
 	// Setup Kafka consumer for inventory and payments events
@@ -158,6 +162,7 @@ func main() {
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	defer workerCancel()
 	go outboxWorker.Start(workerCtx)
+	go service.RetryPayments(workerCtx)
 	log.Info("outbox worker started")
 
 	// Setup router
@@ -215,7 +220,7 @@ func main() {
 	})
 
 	// Register order routes
-	handler.RegisterRoutes(r)
+	handler.RegisterRoutes(r, cfg.OrdersToken)
 
 	// Start server
 	srv := &http.Server{
@@ -259,6 +264,9 @@ func main() {
 }
 
 type config struct {
+	Currency          string
+	PaymentsToken     string
+	OrdersToken       string
 	Port              string
 	DBURL             string
 	KafkaBrokers      []string
@@ -271,7 +279,22 @@ type config struct {
 	OutboxInterval    time.Duration
 }
 
+func (c *config) validate() error {
+	if !regexp.MustCompile(`^[A-Z]{3}$`).MatchString(c.Currency) {
+		return fmt.Errorf("invalid ORDERS_CURRENCY")
+	}
+	if c.OrdersToken == "" || c.PaymentsToken == "" {
+		return fmt.Errorf("ORDERS_SERVICE_TOKEN and PAYMENTS_SERVICE_TOKEN are required")
+	}
+	return nil
+}
+
 func loadConfig() *config {
+	currency := strings.ToUpper(strings.TrimSpace(os.Getenv("ORDERS_CURRENCY")))
+	if currency == "" {
+		currency = "USD"
+	}
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = defaultPort
@@ -331,6 +354,9 @@ func loadConfig() *config {
 	}
 
 	return &config{
+		Currency:          currency,
+		OrdersToken:       strings.TrimSpace(os.Getenv("ORDERS_SERVICE_TOKEN")),
+		PaymentsToken:     strings.TrimSpace(os.Getenv("PAYMENTS_SERVICE_TOKEN")),
 		Port:              port,
 		DBURL:             dbURL,
 		KafkaBrokers:      kafkaBrokers,

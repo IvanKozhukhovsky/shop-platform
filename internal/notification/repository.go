@@ -2,249 +2,83 @@ package notification
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 )
 
-var (
-	ErrDeliveryNotFound = sql.ErrNoRows
-)
-
 type Repository struct {
-	pool   *pgxpool.Pool
-	logger *zap.Logger
+	pool *pgxpool.Pool
 }
 
-func NewRepository(pool *pgxpool.Pool, logger *zap.Logger) *Repository {
-	return &Repository{
-		pool:   pool,
-		logger: logger,
-	}
+func NewRepository(pool *pgxpool.Pool, _ *zap.Logger) *Repository {
+	return &Repository{pool: pool}
 }
 
-// CreateDelivery создает новую запись о доставке уведомления
-func (r *Repository) CreateDelivery(ctx context.Context, delivery *Delivery) error {
-	payloadJSON, err := json.Marshal(delivery.Payload)
-	if err != nil {
-		return err
-	}
-
-	query := `
-		INSERT INTO notifications.deliveries (
-			id, type, event_type, event_id, aggregate_id, payload,
-			status, retry_count, last_error, webhook_url, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-	`
-
-	_, err = r.pool.Exec(ctx, query,
-		delivery.ID,
-		string(delivery.Type),
-		delivery.EventType,
-		delivery.EventID,
-		delivery.AggregateID,
-		payloadJSON,
-		string(delivery.Status),
-		delivery.RetryCount,
-		delivery.LastError,
-		delivery.WebhookURL,
-		delivery.CreatedAt,
-		delivery.UpdatedAt,
-	)
-
-	if err != nil {
-		r.logger.Error("failed to create delivery", zap.Error(err))
-		return err
-	}
-
-	return nil
+// Save the entire fan-out in one transaction before acknowledging Kafka.
+// A repeated message or URL never resets an existing delivery or its retry count.
+func (r *Repository) enqueue(ctx context.Context, eventType, eventID string, aggregateID uuid.UUID, payload map[string]any, urls []string) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO notifications.deliveries (type, event_type, event_id, aggregate_id, payload, webhook_url)
+		SELECT 'email', $1, $2, $3::uuid, $4::jsonb, NULL
+		UNION ALL
+		SELECT 'webhook', $1, $2, $3::uuid, $4::jsonb, url FROM unnest($5::text[]) AS urls(url)
+		WHERE url <> ''
+		ON CONFLICT DO NOTHING`, eventType, eventID, aggregateID, payload, urls)
+	return err
 }
 
-// UpdateDeliveryStatus обновляет статус доставки
-func (r *Repository) UpdateDeliveryStatus(ctx context.Context, deliveryID uuid.UUID, status DeliveryStatus, lastError *string) error {
-	now := time.Now()
-	var sentAt *time.Time
-	if status == DeliveryStatusSent {
-		sentAt = &now
-	}
-
-	query := `
-		UPDATE notifications.deliveries
-		SET status = $1, last_error = $2, updated_at = $3, sent_at = $4
-		WHERE id = $5
-	`
-
-	_, err := r.pool.Exec(ctx, query, string(status), lastError, now, sentAt, deliveryID)
-	if err != nil {
-		r.logger.Error("failed to update delivery status", zap.Error(err))
-		return err
-	}
-
-	return nil
-}
-
-// IncrementRetryCount увеличивает счетчик попыток и обновляет ошибку
-func (r *Repository) IncrementRetryCount(ctx context.Context, deliveryID uuid.UUID, lastError string) error {
-	query := `
-		UPDATE notifications.deliveries
-		SET retry_count = retry_count + 1, last_error = $1, updated_at = $2
-		WHERE id = $3
-	`
-
-	_, err := r.pool.Exec(ctx, query, lastError, time.Now(), deliveryID)
-	if err != nil {
-		r.logger.Error("failed to increment retry count", zap.Error(err))
-		return err
-	}
-
-	return nil
-}
-
-// GetDeliveryByEventID получает доставку по event_id
-func (r *Repository) GetDeliveryByEventID(ctx context.Context, eventID string) (*Delivery, error) {
-	query := `
-		SELECT id, type, event_type, event_id, aggregate_id, payload,
-		       status, retry_count, last_error, webhook_url,
-		       created_at, updated_at, sent_at
-		FROM notifications.deliveries
-		WHERE event_id = $1
-	`
-
-	var delivery Delivery
-	var typeStr, statusStr string
-	var payloadJSON []byte
-
-	var aggregateIDStr string
-	err := r.pool.QueryRow(ctx, query, eventID).Scan(
-		&delivery.ID,
-		&typeStr,
-		&delivery.EventType,
-		&delivery.EventID,
-		&aggregateIDStr,
-		&payloadJSON,
-		&statusStr,
-		&delivery.RetryCount,
-		&delivery.LastError,
-		&delivery.WebhookURL,
-		&delivery.CreatedAt,
-		&delivery.UpdatedAt,
-		&delivery.SentAt,
-	)
-
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, ErrDeliveryNotFound
-		}
-		r.logger.Error("failed to get delivery by event_id", zap.Error(err))
-		return nil, err
-	}
-
-	delivery.AggregateID, err = uuid.Parse(aggregateIDStr)
-	if err != nil {
-		r.logger.Error("failed to parse aggregate_id", zap.Error(err))
-		return nil, err
-	}
-
-	delivery.Type = DeliveryType(typeStr)
-	delivery.Status = DeliveryStatus(statusStr)
-
-	if err := json.Unmarshal(payloadJSON, &delivery.Payload); err != nil {
-		r.logger.Error("failed to unmarshal payload", zap.Error(err))
-		return nil, err
-	}
-
-	return &delivery, nil
-}
-
-// GetPendingDeliveries получает доставки со статусом pending для повторной обработки
-func (r *Repository) GetPendingDeliveries(ctx context.Context, limit int) ([]*Delivery, error) {
-	query := `
-		SELECT id, type, event_type, event_id, aggregate_id, payload,
-		       status, retry_count, last_error, webhook_url,
-		       created_at, updated_at, sent_at
-		FROM notifications.deliveries
-		WHERE status = 'pending' AND retry_count < 5
-		ORDER BY created_at ASC
-		LIMIT $1
-	`
-
-	rows, err := r.pool.Query(ctx, query, limit)
-	if err != nil {
-		r.logger.Error("failed to get pending deliveries", zap.Error(err))
-		return nil, err
-	}
-	defer rows.Close()
-
-	var deliveries []*Delivery
-	for rows.Next() {
-		var delivery Delivery
-		var typeStr, statusStr string
-		var payloadJSON []byte
-		var aggregateIDStr string
-
-		err := rows.Scan(
-			&delivery.ID,
-			&typeStr,
-			&delivery.EventType,
-			&delivery.EventID,
-			&aggregateIDStr,
-			&payloadJSON,
-			&statusStr,
-			&delivery.RetryCount,
-			&delivery.LastError,
-			&delivery.WebhookURL,
-			&delivery.CreatedAt,
-			&delivery.UpdatedAt,
-			&delivery.SentAt,
+// A lease is longer than the webhook timeout. If the process exits during
+// delivery, a worker can reclaim the row. claim_id fences out stale completions.
+func (r *Repository) claim(ctx context.Context) (*Delivery, error) {
+	var d Delivery
+	err := r.pool.QueryRow(ctx, `
+		UPDATE notifications.deliveries d
+		SET next_attempt_at = NOW() + interval '1 minute', claim_id = gen_random_uuid()
+		WHERE id = (
+			SELECT id FROM notifications.deliveries
+			WHERE status IN ('pending', 'failed') AND next_attempt_at <= NOW()
+			ORDER BY next_attempt_at, id
+			LIMIT 1 FOR UPDATE SKIP LOCKED
 		)
-
-		if err != nil {
-			r.logger.Error("failed to scan delivery", zap.Error(err))
-			continue
-		}
-
-		delivery.AggregateID, err = uuid.Parse(aggregateIDStr)
-		if err != nil {
-			r.logger.Error("failed to parse aggregate_id", zap.Error(err))
-			continue
-		}
-
-		delivery.Type = DeliveryType(typeStr)
-		delivery.Status = DeliveryStatus(statusStr)
-
-		if err := json.Unmarshal(payloadJSON, &delivery.Payload); err != nil {
-			r.logger.Error("failed to unmarshal payload", zap.Error(err))
-			continue
-		}
-
-		deliveries = append(deliveries, &delivery)
+		RETURNING id, type, event_type, event_id, aggregate_id, payload,
+		          status, retry_count, last_error, webhook_url, claim_id`).Scan(
+		&d.ID, &d.Type, &d.EventType, &d.EventID, &d.AggregateID, &d.Payload,
+		&d.Status, &d.RetryCount, &d.LastError, &d.WebhookURL, &d.claimID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
 	}
-
-	return deliveries, rows.Err()
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
 }
 
-// AddToDeadLetterQueue добавляет запись в dead-letter queue
-func (r *Repository) AddToDeadLetterQueue(ctx context.Context, deliveryID uuid.UUID, originalPayload map[string]interface{}, errorMessage string, retryCount int) error {
-	payloadJSON, err := json.Marshal(originalPayload)
-	if err != nil {
+func (r *Repository) complete(ctx context.Context, delivery *Delivery, status DeliveryStatus, lastError *string, delay time.Duration) error {
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE notifications.deliveries
+			SET status = $3, last_error = $4, updated_at = NOW(), retry_count = $5,
+			    sent_at = CASE WHEN $3 = 'sent' THEN NOW() END,
+			    next_attempt_at = NOW() + $6 * interval '1 second', claim_id = NULL
+			WHERE id = $1 AND claim_id = $2`,
+			delivery.ID, delivery.claimID, status, lastError, delivery.RetryCount, delay.Seconds())
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("notification delivery lease expired")
+		}
+		if status == DeliveryStatusDeadLetter {
+			_, err = tx.Exec(ctx, `
+				INSERT INTO notifications.dead_letter_queue (delivery_id, original_payload, error_message, retry_count)
+				SELECT id, payload, last_error, retry_count FROM notifications.deliveries WHERE id = $1`,
+				delivery.ID)
+		}
 		return err
-	}
-
-	query := `
-		INSERT INTO notifications.dead_letter_queue (
-			delivery_id, original_payload, error_message, retry_count, created_at
-		) VALUES ($1, $2, $3, $4, $5)
-	`
-
-	_, err = r.pool.Exec(ctx, query, deliveryID, payloadJSON, errorMessage, retryCount, time.Now())
-	if err != nil {
-		r.logger.Error("failed to add to dead letter queue", zap.Error(err))
-		return err
-	}
-
-	return nil
+	})
 }

@@ -29,6 +29,7 @@ type SalesReportRequest struct {
 
 // SalesReportResponse represents sales report response
 type SalesReportResponse struct {
+	Currency    string       `json:"currency"`
 	From        time.Time    `json:"from"`
 	To          time.Time    `json:"to"`
 	DailySales  []DailySales `json:"daily_sales"`
@@ -38,6 +39,7 @@ type SalesReportResponse struct {
 
 // OrdersByStatusResponse represents orders by status response
 type OrdersByStatusResponse struct {
+	Currency       string           `json:"currency"`
 	OrdersByStatus []OrdersByStatus `json:"orders_by_status"`
 }
 
@@ -46,62 +48,10 @@ type ErrorResponse struct {
 	Error string `json:"error"`
 }
 
-// Order event data structures
-type OrderCreatedEventData struct {
-	OrderID    uuid.UUID            `json:"order_id"`
-	UserID     uuid.UUID            `json:"user_id,omitempty"`
-	Items      []OrderItemEventData `json:"items"`
-	TotalCents int                  `json:"total_cents"`
-	CreatedAt  time.Time            `json:"created_at,omitempty"`
-}
-
-type OrderItemEventData struct {
-	ProductID  uuid.UUID `json:"product_id"`
-	Qty        int       `json:"qty"`
-	PriceCents int       `json:"price_cents,omitempty"`
-}
-
-type OrderConfirmedEventData struct {
+// Order events carry the order snapshot. Older events may omit the total.
+type orderEvent struct {
 	OrderID     uuid.UUID `json:"order_id"`
-	TotalCents  int       `json:"total_cents"`
-	ConfirmedAt time.Time `json:"confirmed_at,omitempty"`
-}
-
-type OrderCancelledEventData struct {
-	OrderID     uuid.UUID `json:"order_id"`
-	CancelledAt time.Time `json:"cancelled_at,omitempty"`
-}
-
-type OrderFailedEventData struct {
-	OrderID  uuid.UUID `json:"order_id"`
-	Reason   string    `json:"reason,omitempty"`
-	FailedAt time.Time `json:"failed_at,omitempty"`
-}
-
-// Payment event data structures
-type PaymentAuthorizedEventData struct {
-	PaymentID   uuid.UUID `json:"payment_id"`
-	OrderID     uuid.UUID `json:"order_id"`
-	AmountCents int       `json:"amount_cents"`
-}
-
-type PaymentCapturedEventData struct {
-	PaymentID   uuid.UUID `json:"payment_id"`
-	OrderID     uuid.UUID `json:"order_id"`
-	AmountCents int       `json:"amount_cents"`
-	CapturedAt  time.Time `json:"captured_at,omitempty"`
-}
-
-type PaymentRefundedEventData struct {
-	PaymentID   uuid.UUID `json:"payment_id"`
-	OrderID     uuid.UUID `json:"order_id"`
-	AmountCents int       `json:"amount_cents"`
-	RefundedAt  time.Time `json:"refunded_at,omitempty"`
-}
-
-type PaymentFailedEventData struct {
-	PaymentID   uuid.UUID `json:"payment_id"`
-	OrderID     uuid.UUID `json:"order_id"`
-	AmountCents int       `json:"amount_cents"`
-	Reason      string    `json:"reason,omitempty"`
+	TotalCents  *int64    `json:"total_cents"`
+	Currency    string    `json:"currency"`
+	ConfirmedAt time.Time `json:"confirmed_at"`
 }

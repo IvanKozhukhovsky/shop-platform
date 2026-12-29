@@ -107,7 +107,7 @@ func main() {
 	}
 
 	// Topics to consume
-	topics := []string{"orders.events", "payments.events"}
+	topics := []string{"orders.events"}
 
 	// Start consuming events
 	ctx, cancel := context.WithCancel(context.Background())

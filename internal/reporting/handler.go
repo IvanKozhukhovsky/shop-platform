@@ -3,6 +3,8 @@ package reporting
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -11,16 +13,29 @@ import (
 
 // Handler handles HTTP requests for reporting service
 type Handler struct {
-	service *Service
-	logger  *zap.Logger
+	service         *Service
+	logger          *zap.Logger
+	defaultCurrency string
 }
 
 // NewHandler creates a new reporting handler
 func NewHandler(service *Service, logger *zap.Logger) *Handler {
-	return &Handler{
-		service: service,
-		logger:  logger,
+	currency := strings.ToUpper(strings.TrimSpace(os.Getenv("ORDERS_CURRENCY")))
+	if currency == "" {
+		currency = "USD"
 	}
+	return &Handler{
+		defaultCurrency: currency,
+		service:         service,
+		logger:          logger,
+	}
+}
+
+func (h *Handler) currency(r *http.Request) string {
+	if value := r.URL.Query().Get("currency"); value != "" {
+		return strings.ToUpper(value)
+	}
+	return h.defaultCurrency
 }
 
 // RegisterRoutes registers HTTP routes
@@ -62,7 +77,12 @@ func (h *Handler) GetSalesReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	report, err := h.service.GetSalesReport(r.Context(), from, to)
+	currency := h.currency(r)
+	if !currencyCode.MatchString(currency) {
+		h.respondError(w, http.StatusBadRequest, "currency must be a three-letter code")
+		return
+	}
+	report, err := h.service.GetSalesReport(r.Context(), from, to, currency)
 	if err != nil {
 		h.logger.Error("failed to get sales report",
 			zap.Error(err),
@@ -78,7 +98,12 @@ func (h *Handler) GetSalesReport(w http.ResponseWriter, r *http.Request) {
 
 // GetOrdersByStatus handles GET /api/v1/reports/orders/by-status
 func (h *Handler) GetOrdersByStatus(w http.ResponseWriter, r *http.Request) {
-	report, err := h.service.GetOrdersByStatus(r.Context())
+	currency := h.currency(r)
+	if !currencyCode.MatchString(currency) {
+		h.respondError(w, http.StatusBadRequest, "currency must be a three-letter code")
+		return
+	}
+	report, err := h.service.GetOrdersByStatus(r.Context(), currency)
 	if err != nil {
 		h.logger.Error("failed to get orders by status",
 			zap.Error(err),

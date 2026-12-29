@@ -11,22 +11,25 @@
 
 ## Маршруты
 
-### Публичные (без JWT):
+### Публичные маршруты без JWT
 - `/auth/*` → auth-service (8081)
+- `POST /api/v1/payments/webhooks/stripe` → payments-service (8085). Подпись Stripe проверяет сервис платежей по исходному телу запроса.
 
-### Защищенные (требуется JWT):
+### Защищённые маршруты с JWT
 - `/catalog/*`, `/api/v1/products/*` → catalog-service (8082)
 - `/inventory/*`, `/api/v1/stocks/*`, `/api/v1/reservations/*` → inventory-service (8083)
 - `/orders/*`, `/api/v1/orders/*` → orders-service (8084)
-- `/payments/*`, `/api/v1/payments/*` → payments-service (8085)
 - `/notifications/*`, `/api/v1/notifications/*` → notification-service (8086)
 - `/reports/*`, `/api/v1/reports/*` → reporting-service (8087)
+
+Покупатель инициирует оплату и отменяет заказ через Orders. Gateway передаёт идентификатор из проверенного JWT и свой `X-Service-Token`. Прямые команды оплаты через Gateway закрыты.
 
 ## Переменные окружения
 
 ```bash
 PORT=8080                                    # Порт для прослушивания (по умолчанию 8080)
 JWT_SECRET=your-secret-key                   # Секретный ключ для валидации JWT
+ORDERS_SERVICE_TOKEN=                        # Общий с Orders. Без него запросы заказов отклоняются
 LOG_LEVEL=info                               # Уровень логирования (debug, info, warn, error)
 RATE_LIMIT_RPS=100                           # Запросов в секунду
 RATE_LIMIT_BURST=200                         # Максимальный burst

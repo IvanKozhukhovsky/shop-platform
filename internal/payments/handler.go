@@ -1,245 +1,136 @@
 package payments
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common"
 )
 
 type Handler struct {
-	service *Service
-	logger  *zap.Logger
+	service       *Service
+	logger        *zap.Logger
+	token         string
+	webhookSecret string
 }
 
-func NewHandler(service *Service, logger *zap.Logger) *Handler {
-	return &Handler{
-		service: service,
-		logger:  logger,
-	}
+func NewHandler(service *Service, logger *zap.Logger, token, webhookSecret string) *Handler {
+	return &Handler{service: service, logger: logger, token: token, webhookSecret: webhookSecret}
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
-	r.Post("/api/v1/payments/authorize", h.Authorize)
-	r.Post("/api/v1/payments/capture", h.Capture)
-	r.Post("/api/v1/payments/refund", h.Refund)
-	r.Post("/api/v1/payments/void", h.Void)
+	r.Post("/api/v1/payments/webhooks/stripe", h.stripeWebhook)
+	r.Group(func(r chi.Router) {
+		r.Use(h.requireService)
+		for _, kind := range []string{authorize, capture, refund, void} {
+			r.Post("/api/v1/payments/"+kind, h.command(kind))
+		}
+		r.Get("/api/v1/payments/{id}", h.status)
+	})
 }
 
-// Authorize handles payment authorization request
-func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	defer func() {
-		h.service.metrics.RecordAuthorize()
-		h.service.metrics.RecordLatency(time.Since(start))
-	}()
+func (h *Handler) requireService(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if h.token == "" || len(r.Header.Values("X-Service-Token")) != 1 || subtle.ConstantTimeCompare([]byte(h.token), []byte(r.Header.Get("X-Service-Token"))) != 1 {
+			h.respond(w, http.StatusUnauthorized, ErrorResponse{Error: "service authentication required"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
-	var req AuthorizeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.respondError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	if req.OrderID == uuid.Nil {
-		h.respondError(w, http.StatusBadRequest, "order_id is required")
-		return
-	}
-
-	if req.AmountCents <= 0 {
-		h.respondError(w, http.StatusBadRequest, "amount_cents must be greater than 0")
-		return
-	}
-
-	idempotencyKey := r.Header.Get("Idempotency-Key")
-
-	resp, err := h.service.Authorize(r.Context(), &req, idempotencyKey)
-	if errors.Is(err, ErrPaymentMethodRequired) {
-		h.respondError(w, http.StatusBadRequest, "payment_method is required when using Stripe")
-		return
-	}
+func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		h.logger.Error("authorize failed",
-			zap.Error(err),
-			zap.String("order_id", req.OrderID.String()),
-		)
-
-		if err == ErrPaymentNotFound {
-			h.respondError(w, http.StatusNotFound, "Payment not found")
-			return
-		}
-
-		if errors.Is(err, ErrPaymentAuthorizationFailed) {
-			h.respondError(w, http.StatusPaymentRequired, "Payment authorization failed")
-			return
-		}
-
-		h.respondError(w, http.StatusInternalServerError, "Internal server error")
+		h.failure(w, errInvalidRequest)
 		return
 	}
-
-	h.respondJSON(w, http.StatusOK, resp)
-}
-
-// Capture handles payment capture request
-func (h *Handler) Capture(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	defer func() {
-		h.service.metrics.RecordCapture()
-		h.service.metrics.RecordLatency(time.Since(start))
-	}()
-
-	var req CaptureRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.respondError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	if req.PaymentID == uuid.Nil {
-		h.respondError(w, http.StatusBadRequest, "payment_id is required")
-		return
-	}
-
-	idempotencyKey := r.Header.Get("Idempotency-Key")
-
-	resp, err := h.service.Capture(r.Context(), &req, idempotencyKey)
+	p, err := h.service.repo.GetPaymentByID(r.Context(), id)
 	if err != nil {
-		h.logger.Error("capture failed",
-			zap.Error(err),
-			zap.String("payment_id", req.PaymentID.String()),
-		)
-
-		if err == ErrPaymentNotFound {
-			h.respondError(w, http.StatusNotFound, "Payment not found")
-			return
-		}
-
-		if errors.Is(err, ErrPaymentCaptureFailed) {
-			h.respondError(w, http.StatusPaymentRequired, "Payment capture failed")
-			return
-		}
-
-		errMsg := err.Error()
-		if strings.HasPrefix(errMsg, "payment must be authorized to capture") {
-			h.respondError(w, http.StatusBadRequest, errMsg)
-			return
-		}
-
-		h.respondError(w, http.StatusInternalServerError, "Internal server error")
+		h.failure(w, err)
 		return
 	}
-
-	h.respondJSON(w, http.StatusOK, resp)
+	h.respond(w, http.StatusOK, responseFor(p))
 }
 
-// Refund handles payment refund request
-func (h *Handler) Refund(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	defer func() {
-		h.service.metrics.RecordRefund()
-		h.service.metrics.RecordLatency(time.Since(start))
-	}()
-
-	var req RefundRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.respondError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	if req.PaymentID == uuid.Nil {
-		h.respondError(w, http.StatusBadRequest, "payment_id is required")
-		return
-	}
-
-	idempotencyKey := r.Header.Get("Idempotency-Key")
-
-	resp, err := h.service.Refund(r.Context(), &req, idempotencyKey)
-	if err != nil {
-		h.logger.Error("refund failed",
-			zap.Error(err),
-			zap.String("payment_id", req.PaymentID.String()),
-		)
-
-		if err == ErrPaymentNotFound {
-			h.respondError(w, http.StatusNotFound, "Payment not found")
+func (h *Handler) command(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		defer func() { h.service.metrics.RecordLatency(time.Since(start)) }()
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+		decoder.DisallowUnknownFields()
+		var auth AuthorizeRequest
+		var byID CaptureRequest
+		var input any = &byID
+		if kind == authorize {
+			input = &auth
+		}
+		if decoder.Decode(input) != nil || decoder.Decode(new(any)) != io.EOF {
+			h.failure(w, errInvalidRequest)
 			return
 		}
-
-		if errors.Is(err, ErrPaymentRefundFailed) {
-			h.respondError(w, http.StatusPaymentRequired, "Payment refund failed")
+		if len(r.Header.Values("Idempotency-Key")) != 1 {
+			h.failure(w, errInvalidRequest)
 			return
 		}
-
-		errMsg := err.Error()
-		if strings.HasPrefix(errMsg, "payment must be captured to refund") {
-			h.respondError(w, http.StatusBadRequest, errMsg)
+		key := r.Header.Get("Idempotency-Key")
+		var resp *PaymentResponse
+		var err error
+		switch kind {
+		case authorize:
+			h.service.metrics.RecordAuthorize()
+			resp, err = h.service.Authorize(r.Context(), &auth, key)
+		case capture:
+			h.service.metrics.RecordCapture()
+			resp, err = h.service.Capture(r.Context(), &byID, key)
+		case refund:
+			h.service.metrics.RecordRefund()
+			resp, err = h.service.Refund(r.Context(), &byID, key)
+		case void:
+			resp, err = h.service.Void(r.Context(), &byID, key)
+		}
+		if err != nil {
+			h.failure(w, err)
 			return
 		}
-
-		h.respondError(w, http.StatusInternalServerError, "Internal server error")
-		return
-	}
-
-	h.respondJSON(w, http.StatusOK, resp)
-}
-
-// Void handles POST /api/v1/payments/void — release authorized hold (compensation).
-func (h *Handler) Void(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	defer func() {
-		h.service.metrics.RecordLatency(time.Since(start))
-	}()
-
-	var req VoidRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.respondError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	if req.PaymentID == uuid.Nil {
-		h.respondError(w, http.StatusBadRequest, "payment_id is required")
-		return
-	}
-
-	idempotencyKey := r.Header.Get("Idempotency-Key")
-
-	resp, err := h.service.Void(r.Context(), &req, idempotencyKey)
-	if err != nil {
-		h.logger.Error("void failed",
-			zap.Error(err),
-			zap.String("payment_id", req.PaymentID.String()),
-		)
-
-		if err == ErrPaymentNotFound {
-			h.respondError(w, http.StatusNotFound, "Payment not found")
-			return
+		code := http.StatusOK
+		if pending(resp.Status) {
+			code = http.StatusAccepted
 		}
-
-		errMsg := err.Error()
-		if strings.HasPrefix(errMsg, "payment must be authorized to void") {
-			h.respondError(w, http.StatusBadRequest, errMsg)
-			return
-		}
-
-		h.respondError(w, http.StatusInternalServerError, "Internal server error")
-		return
-	}
-
-	h.respondJSON(w, http.StatusOK, resp)
-}
-
-func (h *Handler) respondJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(data); err != nil {
-		h.logger.Error("failed to encode response", zap.Error(err))
+		h.respond(w, code, resp)
 	}
 }
 
-func (h *Handler) respondError(w http.ResponseWriter, status int, message string) {
-	h.respondJSON(w, status, ErrorResponse{Error: message})
+func (h *Handler) failure(w http.ResponseWriter, err error) {
+	var conflict *stateConflict
+	switch {
+	case errors.Is(err, errInvalidRequest), errors.Is(err, ErrPaymentMethodRequired):
+		h.respond(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+	case errors.Is(err, ErrPaymentNotFound):
+		h.respond(w, http.StatusNotFound, ErrorResponse{Error: err.Error()})
+	case errors.Is(err, ErrPaymentAuthorizationFailed), errors.Is(err, ErrPaymentCaptureFailed), errors.Is(err, ErrPaymentRefundFailed):
+		h.respond(w, http.StatusPaymentRequired, ErrorResponse{Error: err.Error()})
+	case errors.As(err, &conflict):
+		h.respond(w, http.StatusConflict, ErrorResponse{Error: err.Error(), Status: conflict.Status})
+	case errors.Is(err, errConflict), errors.Is(err, errBusy):
+		h.respond(w, http.StatusConflict, ErrorResponse{Error: err.Error()})
+	default:
+		h.logger.Error("payment operation unresolved", zap.Error(err))
+		h.respond(w, http.StatusServiceUnavailable, ErrorResponse{Error: "retry the same operation with the same key"})
+	}
+}
+
+func (h *Handler) respond(w http.ResponseWriter, status int, data any) {
+	if err := common.EncodeJSON(w, status, data); err != nil {
+		h.logger.Warn("payment response failed", zap.Error(err))
+	}
 }

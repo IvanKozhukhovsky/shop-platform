@@ -10,12 +10,15 @@ import (
 type PaymentStatus string
 
 const (
-	PaymentStatusPending    PaymentStatus = "pending"
-	PaymentStatusAuthorized PaymentStatus = "authorized"
-	PaymentStatusCaptured   PaymentStatus = "captured"
-	PaymentStatusFailed     PaymentStatus = "failed"
-	PaymentStatusRefunded   PaymentStatus = "refunded"
-	PaymentStatusVoided     PaymentStatus = "voided"
+	PaymentStatusRequiresAction PaymentStatus = "requires_action"
+	PaymentStatusProcessing     PaymentStatus = "processing"
+	PaymentStatusRefundPending  PaymentStatus = "refund_pending"
+	PaymentStatusPending        PaymentStatus = "pending"
+	PaymentStatusAuthorized     PaymentStatus = "authorized"
+	PaymentStatusCaptured       PaymentStatus = "captured"
+	PaymentStatusFailed         PaymentStatus = "failed"
+	PaymentStatusRefunded       PaymentStatus = "refunded"
+	PaymentStatusVoided         PaymentStatus = "voided"
 )
 
 // Payment represents a payment record
@@ -27,6 +30,8 @@ type Payment struct {
 	Status        PaymentStatus
 	ProviderName  ProviderName
 	TransactionID string // PSP reference (e.g. Stripe PaymentIntent id)
+	RefundID      string
+	RefundKeyHash string
 	PaymentMethod string // optional, provider-specific token/id from client
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
@@ -34,76 +39,43 @@ type Payment struct {
 
 // AuthorizeRequest represents request for payment authorization
 type AuthorizeRequest struct {
+	PaymentID     uuid.UUID `json:"payment_id,omitempty"`
 	OrderID       uuid.UUID `json:"order_id"`
 	AmountCents   int       `json:"amount_cents"`
 	Currency      string    `json:"currency,omitempty"`
 	PaymentMethod string    `json:"payment_method,omitempty"` // e.g. Stripe pm_... when using Stripe
 }
 
-// AuthorizeResponse represents response for payment authorization
-type AuthorizeResponse struct {
-	PaymentID   uuid.UUID     `json:"payment_id"`
-	OrderID     uuid.UUID     `json:"order_id"`
-	AmountCents int           `json:"amount_cents"`
-	Currency    string        `json:"currency"`
-	Status      PaymentStatus `json:"status"`
+// A client secret is returned only to the calling service for an active challenge.
+type PaymentResponse struct {
+	PaymentID     uuid.UUID     `json:"payment_id"`
+	OrderID       uuid.UUID     `json:"order_id"`
+	AmountCents   int           `json:"amount_cents"`
+	Currency      string        `json:"currency"`
+	Status        PaymentStatus `json:"status"`
+	ClientSecret  string        `json:"client_secret,omitempty"`
+	NextActionURL string        `json:"next_action_url,omitempty"`
 }
 
-// CaptureRequest represents request for payment capture
+type AuthorizeResponse = PaymentResponse
+type CaptureResponse = PaymentResponse
+type RefundResponse = PaymentResponse
+type VoidResponse = PaymentResponse
+
 type CaptureRequest struct {
 	PaymentID uuid.UUID `json:"payment_id"`
 }
+type RefundRequest = CaptureRequest
+type VoidRequest = CaptureRequest
 
-// CaptureResponse represents response for payment capture
-type CaptureResponse struct {
-	PaymentID   uuid.UUID     `json:"payment_id"`
-	OrderID     uuid.UUID     `json:"order_id"`
-	AmountCents int           `json:"amount_cents"`
-	Status      PaymentStatus `json:"status"`
-}
-
-// RefundRequest represents request for payment refund
-type RefundRequest struct {
-	PaymentID uuid.UUID `json:"payment_id"`
-}
-
-// RefundResponse represents response for payment refund
-type RefundResponse struct {
-	PaymentID   uuid.UUID     `json:"payment_id"`
-	OrderID     uuid.UUID     `json:"order_id"`
-	AmountCents int           `json:"amount_cents"`
-	Status      PaymentStatus `json:"status"`
-}
-
-// VoidRequest releases an authorized-but-not-captured hold (compensation step).
-type VoidRequest struct {
-	PaymentID uuid.UUID `json:"payment_id"`
-}
-
-// VoidResponse represents response for void
-type VoidResponse struct {
-	PaymentID   uuid.UUID     `json:"payment_id"`
-	OrderID     uuid.UUID     `json:"order_id"`
-	AmountCents int           `json:"amount_cents"`
-	Status      PaymentStatus `json:"status"`
-}
-
-// ErrorResponse represents an error response
 type ErrorResponse struct {
-	Error string `json:"error"`
-}
-
-// IdempotencyRecord represents a record for idempotency key
-type IdempotencyRecord struct {
-	Key            string
-	ResponseStatus int
-	ResponseBody   []byte
-	CreatedAt      time.Time
-	ExpiresAt      time.Time
+	Error  string        `json:"error"`
+	Status PaymentStatus `json:"status,omitempty"`
 }
 
 // OutboxRecord represents an outbox record for event publishing
 type OutboxRecord struct {
+	EventID     uuid.UUID
 	ID          int64
 	AggregateID uuid.UUID
 	EventType   string

@@ -3,19 +3,24 @@ package payments
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
+
+	"shop-platform/internal/common"
 )
 
-// StripeProvider calls Stripe REST API (PaymentIntents with manual capture).
-// Expects PAYMENT_STRIPE_SECRET_KEY and optional PAYMENT_STRIPE_API_BASE (default https://api.stripe.com).
 type StripeProvider struct {
 	secretKey string
 	apiBase   string
+	returnURL string
 	client    *http.Client
 }
 
@@ -23,156 +28,217 @@ func NewStripeProvider(secretKey, apiBase string) *StripeProvider {
 	if apiBase == "" {
 		apiBase = "https://api.stripe.com"
 	}
-	return &StripeProvider{
-		secretKey: strings.TrimSpace(secretKey),
-		apiBase:   strings.TrimRight(apiBase, "/"),
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-	}
+	return &StripeProvider{secretKey: strings.TrimSpace(secretKey), apiBase: strings.TrimRight(apiBase, "/"),
+		client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
-func (s *StripeProvider) Name() ProviderName { return ProviderStripe }
+func (*StripeProvider) Name() ProviderName { return ProviderStripe }
 
-func (s *StripeProvider) Authorize(ctx context.Context, in *ProviderAuthorizeInput) (*ProviderAuthorizeResult, error) {
-	if strings.TrimSpace(in.PaymentMethod) == "" {
-		return nil, fmt.Errorf("stripe: payment_method is required (Stripe PaymentMethod id)")
+type stripeObject struct {
+	ID               string `json:"id"`
+	PaymentIntent    string `json:"payment_intent"`
+	Status           string `json:"status"`
+	Amount           int    `json:"amount"`
+	AmountReceived   int    `json:"amount_received"`
+	AmountCapturable int    `json:"amount_capturable"`
+	Currency         string `json:"currency"`
+	ClientSecret     string `json:"client_secret"`
+	NextAction       struct {
+		Redirect struct {
+			URL string `json:"url"`
+		} `json:"redirect_to_url"`
+	} `json:"next_action"`
+}
+
+// The same invariants apply to direct responses, polling and signed events.
+// In particular, a partial capture cannot settle an entire order.
+func (obj *stripeObject) matches(ref string, amount int, currency string, refund bool) bool {
+	if obj.ID == "" || obj.Amount != amount || !strings.EqualFold(obj.Currency, currency) {
+		return false
 	}
-	form := url.Values{}
-	form.Set("amount", fmt.Sprintf("%d", in.AmountCents))
-	form.Set("currency", strings.ToLower(strings.TrimSpace(in.Currency)))
-	form.Set("capture_method", "manual")
-	form.Set("payment_method", strings.TrimSpace(in.PaymentMethod))
-	form.Set("confirm", "true")
-	form.Set("metadata[internal_payment_id]", in.InternalPaymentID.String())
-	form.Set("metadata[order_id]", in.OrderID.String())
+	if refund {
+		return ref != "" && obj.PaymentIntent == ref
+	}
+	if ref != "" && obj.ID != ref {
+		return false
+	}
+	switch obj.Status {
+	case "succeeded":
+		return obj.AmountReceived == amount
+	case "requires_capture":
+		return obj.AmountCapturable == amount
+	}
+	return true
+}
 
-	code, body, err := s.postForm(ctx, "/v1/payment_intents", form)
+var (
+	errStripeRejected = errors.New("stripe: request rejected")
+	errStripeMismatch = errors.New("stripe: response does not match payment")
+)
+
+func (obj *stripeObject) intentResult() (*ProviderResult, error) {
+	result := &ProviderResult{ProviderPaymentID: obj.ID}
+	switch obj.Status {
+	case "requires_capture":
+		result.Status = PaymentStatusAuthorized
+	case "succeeded":
+		result.Status = PaymentStatusCaptured
+	case "requires_action":
+		result.Status = PaymentStatusRequiresAction
+		result.ClientSecret = obj.ClientSecret
+		result.NextActionURL = obj.NextAction.Redirect.URL
+	case "processing":
+		result.Status = PaymentStatusProcessing
+	case "canceled":
+		result.Status = PaymentStatusVoided
+	case "requires_payment_method":
+		result.Status = PaymentStatusFailed
+	default:
+		return nil, fmt.Errorf("stripe: unsupported intent status %q", obj.Status)
+	}
+	return result, nil
+}
+
+func (obj *stripeObject) refundResult() (*ProviderResult, error) {
+	result := &ProviderResult{RefundID: obj.ID}
+	switch obj.Status {
+	case "succeeded":
+		result.Status = PaymentStatusRefunded
+	case "pending", "requires_action":
+		result.Status = PaymentStatusRefundPending
+	case "failed", "canceled":
+		return nil, ErrPaymentRefundFailed
+	default:
+		return nil, fmt.Errorf("stripe: unsupported refund status %q", obj.Status)
+	}
+	return result, nil
+}
+
+func (s *StripeProvider) Authorize(ctx context.Context, in *ProviderAuthorizeInput) (*ProviderResult, error) {
+	if !stripeMethod.MatchString(in.PaymentMethod) {
+		return nil, ErrPaymentMethodRequired
+	}
+	form := url.Values{
+		"amount": {strconv.Itoa(in.AmountCents)}, "currency": {strings.ToLower(in.Currency)},
+		"capture_method": {"manual"}, "payment_method": {in.PaymentMethod}, "confirm": {"true"},
+		"metadata[internal_payment_id]": {in.InternalPaymentID.String()}, "metadata[order_id]": {in.OrderID.String()},
+	}
+	if s.returnURL != "" {
+		form.Set("return_url", s.returnURL)
+	} else {
+		form.Set("automatic_payment_methods[enabled]", "true")
+		form.Set("automatic_payment_methods[allow_redirects]", "never")
+	}
+	obj, err := s.request(ctx, "/v1/payment_intents", form, in.OperationID, ErrPaymentAuthorizationFailed)
 	if err != nil {
 		return nil, err
 	}
-	var pi stripePaymentIntent
-	if err := json.Unmarshal(body, &pi); err != nil {
-		return nil, fmt.Errorf("stripe: decode payment_intent: %w", err)
+	if !obj.matches("", in.AmountCents, in.Currency, false) {
+		return nil, errStripeMismatch
 	}
-	if pi.Error != nil {
+	if obj.Status == "requires_payment_method" {
 		return nil, ErrPaymentAuthorizationFailed
 	}
-	if code != http.StatusOK {
-		return nil, fmt.Errorf("stripe: authorize HTTP %d", code)
-	}
-	switch pi.Status {
-	case "requires_capture", "succeeded":
-		return &ProviderAuthorizeResult{ProviderPaymentID: pi.ID}, nil
-	case "requires_action", "processing":
-		return nil, fmt.Errorf("stripe: payment_intent %s requires client completion (status=%s)", pi.ID, pi.Status)
-	default:
-		return nil, ErrPaymentAuthorizationFailed
-	}
+	return obj.intentResult()
 }
 
-func (s *StripeProvider) Capture(ctx context.Context, in *ProviderCaptureInput) error {
-	if strings.TrimSpace(in.ProviderPaymentID) == "" {
-		return fmt.Errorf("stripe: missing provider payment id")
+func (s *StripeProvider) changeIntent(ctx context.Context, in *ProviderInput, action string, decline error) (*stripeObject, error) {
+	if in.ProviderPaymentID == "" {
+		return nil, errStripeMismatch
 	}
-	form := url.Values{}
-	code, body, err := s.postForm(ctx, "/v1/payment_intents/"+url.PathEscape(in.ProviderPaymentID)+"/capture", form)
+	path := "/v1/payment_intents/" + url.PathEscape(in.ProviderPaymentID)
+	obj, err := s.request(ctx, path+"/"+action, url.Values{}, in.OperationID, decline)
+	if errors.Is(err, errStripeRejected) {
+		// A concurrent confirmation or expiry can win a race with cancel/capture.
+		// Resolve against that exact intent before deciding what happened.
+		obj, err = s.request(ctx, path, nil, uuid.Nil, nil)
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var pi stripePaymentIntent
-	if err := json.Unmarshal(body, &pi); err != nil {
-		return fmt.Errorf("stripe: decode capture: %w", err)
+	if !obj.matches(in.ProviderPaymentID, in.AmountCents, in.Currency, false) {
+		return nil, errStripeMismatch
 	}
-	if pi.Error != nil {
-		return ErrPaymentCaptureFailed
-	}
-	if code != http.StatusOK || pi.Status != "succeeded" {
-		return ErrPaymentCaptureFailed
-	}
-	return nil
+	return obj, nil
 }
 
-func (s *StripeProvider) Refund(ctx context.Context, in *ProviderRefundInput) error {
-	if strings.TrimSpace(in.ProviderPaymentID) == "" {
-		return fmt.Errorf("stripe: missing provider payment id")
-	}
-	form := url.Values{}
-	form.Set("payment_intent", strings.TrimSpace(in.ProviderPaymentID))
-	code, body, err := s.postForm(ctx, "/v1/refunds", form)
+func (s *StripeProvider) Capture(ctx context.Context, in *ProviderCaptureInput) (*ProviderResult, error) {
+	obj, err := s.changeIntent(ctx, in, "capture", ErrPaymentCaptureFailed)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var ref struct {
-		Error  *stripeErr `json:"error"`
-		Status string     `json:"status"`
+	if obj.Status == "requires_payment_method" || obj.Status == "canceled" {
+		return nil, ErrPaymentCaptureFailed
 	}
-	if err := json.Unmarshal(body, &ref); err != nil {
-		return fmt.Errorf("stripe: decode refund: %w", err)
+	if obj.Status != "succeeded" && obj.Status != "processing" {
+		return nil, fmt.Errorf("stripe: unexpected capture status %q", obj.Status)
 	}
-	if ref.Error != nil {
-		return ErrPaymentRefundFailed
-	}
-	if code != http.StatusOK {
-		return ErrPaymentRefundFailed
-	}
-	return nil
+	return obj.intentResult()
 }
 
-func (s *StripeProvider) Void(ctx context.Context, in *ProviderVoidInput) error {
-	if strings.TrimSpace(in.ProviderPaymentID) == "" {
-		return fmt.Errorf("stripe: missing provider payment id")
-	}
-	form := url.Values{}
-	code, body, err := s.postForm(ctx, "/v1/payment_intents/"+url.PathEscape(in.ProviderPaymentID)+"/cancel", form)
+func (s *StripeProvider) Refund(ctx context.Context, in *ProviderRefundInput) (*ProviderResult, error) {
+	form := url.Values{"payment_intent": {in.ProviderPaymentID}, "metadata[internal_payment_id]": {in.InternalPaymentID.String()}}
+	obj, err := s.request(ctx, "/v1/refunds", form, in.OperationID, ErrPaymentRefundFailed)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var pi stripePaymentIntent
-	if err := json.Unmarshal(body, &pi); err != nil {
-		return fmt.Errorf("stripe: decode cancel: %w", err)
+	if !obj.matches(in.ProviderPaymentID, in.AmountCents, in.Currency, true) {
+		return nil, errStripeMismatch
 	}
-	if pi.Error != nil {
-		return fmt.Errorf("stripe: cancel failed: %s", pi.Error.Message)
-	}
-	if code != http.StatusOK {
-		return fmt.Errorf("stripe: cancel HTTP %d", code)
-	}
-	return nil
+	return obj.refundResult()
 }
 
-func (s *StripeProvider) postForm(ctx context.Context, path string, form url.Values) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.apiBase+path, strings.NewReader(form.Encode()))
+func (s *StripeProvider) Void(ctx context.Context, in *ProviderVoidInput) (*ProviderResult, error) {
+	obj, err := s.changeIntent(ctx, in, "cancel", nil)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	// If the money was already captured, Orders must request a refund.
+	if obj.Status != "canceled" && obj.Status != "succeeded" {
+		return nil, fmt.Errorf("stripe: unexpected cancellation status %q", obj.Status)
+	}
+	return obj.intentResult()
+}
+
+func (s *StripeProvider) request(ctx context.Context, path string, form url.Values, operationID uuid.UUID, decline error) (*stripeObject, error) {
+	method := http.MethodGet
+	if form != nil {
+		if operationID == uuid.Nil {
+			return nil, errors.New("stripe: missing operation ID")
+		}
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, s.apiBase+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Idempotency-Key", operationID.String())
+	}
 	req.SetBasicAuth(s.secretKey, "")
+	//nolint:gosec // The base URL is operator configuration, IDs are escaped and redirects are disabled.
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("stripe: request: %w", err)
+		return nil, fmt.Errorf("stripe: request: %w", err)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return 0, nil, err
+	defer common.CloseAndLog(resp.Body, nil, "stripe response")
+	if resp.StatusCode != http.StatusOK {
+		// Transport issues, rate limits and 5xx do not prove a decline.
+		if decline != nil && (resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusBadRequest && path == "/v1/payment_intents") {
+			return nil, decline
+		}
+		if resp.StatusCode == http.StatusBadRequest {
+			return nil, errStripeRejected
+		}
+		return nil, fmt.Errorf("stripe: HTTP %d", resp.StatusCode)
 	}
-	if err := resp.Body.Close(); err != nil {
-		return 0, nil, fmt.Errorf("stripe: close response body: %w", err)
+	var obj stripeObject
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&obj); err != nil {
+		return nil, err
 	}
-	return resp.StatusCode, body, nil
+	if obj.ID == "" {
+		return nil, errors.New("stripe: missing response ID")
+	}
+	return &obj, nil
 }
-
-type stripePaymentIntent struct {
-	ID     string     `json:"id"`
-	Status string     `json:"status"`
-	Error  *stripeErr `json:"error"`
-}
-
-type stripeErr struct {
-	Type        string `json:"type"`
-	Code        string `json:"code"`
-	Message     string `json:"message"`
-	DeclineCode string `json:"decline_code"`
-}
-
-var _ PaymentProvider = (*StripeProvider)(nil)

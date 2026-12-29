@@ -88,11 +88,8 @@ func (r *Reservation) ToResponse() ReservationResponse {
 
 // OrderCreatedEventData represents data from order.created event
 type OrderCreatedEventData struct {
-	OrderID uuid.UUID `json:"order_id"`
-	UserID  uuid.UUID `json:"user_id"`
-	Items   []struct {
-		ProductID uuid.UUID `json:"product_id"`
-		Qty       int       `json:"qty"`
-	} `json:"items"`
-	TotalCents int `json:"total_cents"`
+	OrderID    uuid.UUID                `json:"order_id"`
+	UserID     uuid.UUID                `json:"user_id"`
+	Items      []ReservationItemRequest `json:"items"`
+	TotalCents int                      `json:"total_cents"`
 }

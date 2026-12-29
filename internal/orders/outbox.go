@@ -7,12 +7,13 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/kafka"
 )
 
 // Producer interface for publishing events
 type Producer interface {
-	Publish(ctx context.Context, topic, aggregateID, eventType string, data json.RawMessage, traceID string) error
-	Close() error
+	PublishEvent(ctx context.Context, topic string, event *kafka.Event) error
 }
 
 // OutboxWorker handles publishing outbox events to Kafka
@@ -125,9 +126,12 @@ func (w *OutboxWorker) processRecord(ctx context.Context, record OutboxRecord) e
 		return fmt.Errorf("aggregate_id not found in payload")
 	}
 
-	// Publish to Kafka using Producer interface
-	// Producer.Publish(ctx, topic, aggregateID, eventType, data json.RawMessage, traceID string)
-	if err := w.producer.Publish(ctx, w.topic, aggregateID, record.EventType, record.Payload, ""); err != nil {
+	// Preserve the original identity and occurrence time across retries.
+	event := &kafka.Event{
+		EventID: record.EventID.String(), EventType: record.EventType, AggregateID: aggregateID,
+		Data: record.Payload, OccurredAt: record.CreatedAt, SchemaVersion: 1,
+	}
+	if err := w.producer.PublishEvent(ctx, w.topic, event); err != nil {
 		return fmt.Errorf("failed to publish event: %w", err)
 	}
 

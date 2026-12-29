@@ -21,7 +21,7 @@ paths:
       parameters:
         - name: page
           in: query
-          description: Page number (default: 1)
+          description: Page number, defaults to 1
           required: false
           schema:
             type: integer
@@ -29,7 +29,7 @@ paths:
             default: 1
         - name: page_size
           in: query
-          description: Number of items per page (default: 20, max: 100)
+          description: Number of items per page, defaults to 20 with a maximum of 100
           required: false
           schema:
             type: integer
@@ -287,7 +287,7 @@ components:
           minimum: 0
         enabled:
           type: boolean
-          description: Whether the product is enabled (default: true)
+          description: Whether the product is enabled, defaults to true
           default: true
       required:
         - sku

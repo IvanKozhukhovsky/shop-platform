@@ -21,8 +21,7 @@ func setupTestDB(t *testing.T) (*pgxpool.Pool, func()) {
 	testutil.SkipWithoutDocker(t)
 	ctx := context.Background()
 
-	pgContainer, err := postgres.RunContainer(ctx,
-		testcontainers.WithImage("postgres:16-alpine"),
+	pgContainer, err := postgres.Run(ctx, "postgres:16-alpine",
 		postgres.WithDatabase("testdb"),
 		postgres.WithUsername("postgres"),
 		postgres.WithPassword("postgres"),
