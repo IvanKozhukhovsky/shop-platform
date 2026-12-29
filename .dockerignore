@@ -1,0 +1,10 @@
+# Local configuration and service credentials
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.kubeconfig
+.git
+bin/
+logs/
+coverage.out

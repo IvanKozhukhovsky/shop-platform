@@ -14,7 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/go-chi/cors"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -125,7 +125,16 @@ func main() {
 	}
 	log.Info("payment provider configured", zap.String("provider", string(providerRegistry.DefaultName())))
 	service := payments.NewService(repo, log, metrics, cfg.IdempotencyTTL, providerRegistry)
-	handler := payments.NewHandler(service, log)
+	token := strings.TrimSpace(os.Getenv("PAYMENTS_SERVICE_TOKEN"))
+	if token == "" {
+		log.Fatal("PAYMENTS_SERVICE_TOKEN must be set")
+	}
+	signingSecret := strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_WEBHOOK_SECRET"))
+	if _, ok := providerRegistry.ByName(payments.ProviderStripe); ok && signingSecret == "" {
+		log.Fatal("Stripe requires PAYMENT_STRIPE_WEBHOOK_SECRET")
+	}
+	handler := payments.NewHandler(service, log, token, signingSecret)
+	go service.Reconcile(rootCtx)
 
 	// Outbox worker (со своим Start/Stop)
 	outboxWorker := payments.NewOutboxWorker(
@@ -165,15 +174,6 @@ func main() {
 	r.Use(common.OTELHTTPMiddleware(serviceName))
 	r.Use(common.HTTPZapAccessLog(log))
 	r.Use(common.PrometheusMiddleware)
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   []string{"*"},
-		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "Idempotency-Key"},
-		ExposedHeaders:   []string{"Link"},
-		AllowCredentials: true,
-		MaxAge:           300,
-	}))
-
 	// Prometheus
 	r.Handle("/metrics", promhttp.Handler())
 
@@ -289,14 +289,14 @@ func loadConfig() *config {
 
 	idempotencyTTL := defaultIdempotencyTTL
 	if ittl := os.Getenv("IDEMPOTENCY_TTL"); ittl != "" {
-		if d, err := time.ParseDuration(ittl); err == nil {
+		if d, err := time.ParseDuration(ittl); err == nil && d > 0 {
 			idempotencyTTL = d
 		}
 	}
 
 	outboxPollInterval := defaultOutboxPollInterval
 	if opi := os.Getenv("OUTBOX_POLL_INTERVAL"); opi != "" {
-		if d, err := time.ParseDuration(opi); err == nil {
+		if d, err := time.ParseDuration(opi); err == nil && d > 0 {
 			outboxPollInterval = d
 		}
 	}

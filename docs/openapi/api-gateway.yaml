@@ -8,9 +8,11 @@ info:
     The gateway validates JWT on protected routes; obtain tokens via `/auth/login` or `/auth/register`.
 
     **Alternate prefixes:** JWT-protected backends are also reachable with a service-style first segment
-    (`/catalog`, `/inventory`, `/orders`, `/payments`, `/notifications`, `/reports`). The gateway strips
+    (`/catalog`, `/inventory`, `/orders`, `/notifications`, `/reports`). The gateway strips
     that segment and forwards the remainder (e.g. `GET /catalog/api/v1/products` → catalog `GET /api/v1/products`).
     Prefer `/api/v1/...` at the gateway root for new integrations.
+    Use Orders to initiate or cancel a payment. The only public Payments route is the Stripe
+    webhook. Payments validates Stripe-Signature over the original request body.
   version: 1.0.0
 
 servers:
@@ -26,7 +28,6 @@ tags:
   - name: Stocks
   - name: Reservations
   - name: Orders
-  - name: payments
   - name: Webhooks
   - name: Reports
   - name: Operations
@@ -127,22 +128,8 @@ paths:
   /orders/api/v1/orders/{id}/cancel:
     $ref: './orders-service.yaml#/paths/~1orders~1api~1v1~1orders~1{id}~1cancel'
 
-  /api/v1/payments/authorize:
-    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1authorize'
-  /api/v1/payments/capture:
-    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1capture'
-  /api/v1/payments/refund:
-    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1refund'
-  /api/v1/payments/void:
-    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1void'
-  /payments/api/v1/payments/authorize:
-    $ref: './payments-service.yaml#/paths/~1payments~1api~1v1~1payments~1authorize'
-  /payments/api/v1/payments/capture:
-    $ref: './payments-service.yaml#/paths/~1payments~1api~1v1~1payments~1capture'
-  /payments/api/v1/payments/refund:
-    $ref: './payments-service.yaml#/paths/~1payments~1api~1v1~1payments~1refund'
-  /payments/api/v1/payments/void:
-    $ref: './payments-service.yaml#/paths/~1payments~1api~1v1~1payments~1void'
+  /api/v1/payments/webhooks/stripe:
+    $ref: './payments-service.yaml#/paths/~1api~1v1~1payments~1webhooks~1stripe'
 
   /api/v1/webhooks/test:
     $ref: './notification-service.yaml#/paths/~1api~1v1~1webhooks~1test'

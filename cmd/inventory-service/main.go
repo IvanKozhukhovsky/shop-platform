@@ -22,7 +22,6 @@ import (
 
 	"shop-platform/internal/common"
 	"shop-platform/internal/common/dbpool"
-	"shop-platform/internal/common/idempotency"
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/logger"
 	otelx "shop-platform/internal/common/otel"
@@ -111,9 +110,7 @@ func main() {
 
 	service := inventory.NewService(repo, log, metrics, kafkaProducer)
 
-	// Idempotency store
-	idempotencyStore := idempotency.NewPostgresStore(pool, log)
-	handler := inventory.NewHandler(service, log, idempotencyStore)
+	handler := inventory.NewHandler(service, log)
 
 	// Setup Kafka consumer
 	consumer, err := kafka.NewConsumer(cfg.KafkaBrokers, cfg.KafkaGroupID, log)
@@ -124,7 +121,15 @@ func main() {
 
 	// Subscribe to order events
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	outboxDone := make(chan struct{})
+	go func() {
+		defer close(outboxDone)
+		service.RunOutbox(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-outboxDone
+	}()
 
 	topics := []string{"orders.events"}
 

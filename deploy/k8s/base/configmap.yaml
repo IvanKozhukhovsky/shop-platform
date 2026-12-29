@@ -4,6 +4,7 @@ metadata:
   name: app-config
 data:
   kafka-brokers: "kafka:9092"
+  orders-currency: "USD"
   log-level: "info"
 
 

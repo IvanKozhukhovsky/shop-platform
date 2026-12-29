@@ -44,6 +44,11 @@ spec:
           value: "http://notification-service:80"
         - name: REPORTING_SERVICE_URL
           value: "http://reporting-service:80"
+        - name: ORDERS_SERVICE_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: orders-secrets
+              key: service-token
         - name: LOG_LEVEL
           value: "info"
         resources:

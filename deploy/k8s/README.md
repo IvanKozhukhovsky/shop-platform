@@ -37,7 +37,13 @@ kubectl create secret generic auth-secrets \
 
 Полный список секретов и ключей — в файле `base/secrets-example.yaml` (используйте как шаблон, не коммитьте реальные значения).
 
-2. Примените манифесты:
+Задайте два разных случайных значения `service-token` в секретах `orders-secrets` и `payments-secrets`. Первое используют Gateway и Orders, второе используют Orders и Payments. Задайте одинаковый `jwt-secret` для Auth и Gateway. Не применяйте шаблон с пустыми значениями.
+
+В development провайдер платежей по умолчанию `mock`. В production явно укажите `mock` или `stripe` в ключе `provider` секрета `payments-secrets`. Для Stripe в этом же секрете задайте `stripe-secret-key` и `stripe-webhook-secret`. В Stripe укажите HTTPS-адрес Gateway с путём `/api/v1/payments/webhooks/stripe`. Маршрут принимает только POST. Проверку подписи выполняет Payments.
+
+В `app-config` ключ `orders-currency` задаёт валюту цен каталога и валюту отчётов по умолчанию. Перед запуском примените SQL-миграции всех сервисов.
+
+2. Примените манифесты для выбранной среды.
 
 ```bash
 # Development

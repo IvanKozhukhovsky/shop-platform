@@ -2,68 +2,55 @@ package payments
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 )
 
-// ProviderRegistry resolves PaymentProvider by name (from config / env).
 type ProviderRegistry struct {
 	defaultName ProviderName
 	providers   map[ProviderName]PaymentProvider
 }
 
-// NewProviderRegistry builds the registry from environment (single default provider for all new payments).
 func NewProviderRegistry() (*ProviderRegistry, error) {
-	name := strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER"))
-	if name == "" {
-		name = string(ProviderMock)
+	name := ProviderName(strings.ToLower(strings.TrimSpace(os.Getenv("PAYMENT_PROVIDER"))))
+	production := os.Getenv("ENV") == "production"
+	if name == "" && !production {
+		name = ProviderMock
 	}
-	pn := ProviderName(strings.ToLower(name))
-
-	providers := make(map[ProviderName]PaymentProvider)
-
-	mockCfg := os.Getenv("PAYMENT_MOCK_CONFIG")
-	mock, err := NewMockProviderFromConfig(mockCfg)
+	if name != ProviderMock && name != ProviderStripe {
+		return nil, fmt.Errorf("set PAYMENT_PROVIDER to mock or stripe")
+	}
+	mock, err := NewMockProviderFromConfig(os.Getenv("PAYMENT_MOCK_CONFIG"))
 	if err != nil {
 		return nil, err
 	}
-	providers[ProviderMock] = mock
-
-	switch pn {
-	case ProviderMock:
-		// already added
-	case ProviderStripe:
-		secret := strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_SECRET_KEY"))
+	registry := &ProviderRegistry{defaultName: name, providers: map[ProviderName]PaymentProvider{ProviderMock: mock}}
+	// Keep previously created Stripe payments serviceable when switching defaults.
+	secret := strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_SECRET_KEY"))
+	if secret != "" || name == ProviderStripe {
 		if secret == "" {
 			return nil, fmt.Errorf("PAYMENT_PROVIDER=stripe requires PAYMENT_STRIPE_SECRET_KEY")
 		}
 		apiBase := strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_API_BASE"))
-		providers[ProviderStripe] = NewStripeProvider(secret, apiBase)
-	default:
-		return nil, fmt.Errorf("unknown PAYMENT_PROVIDER %q (supported: mock, stripe)", name)
+		if production && apiBase != "" && apiBase != "https://api.stripe.com" {
+			return nil, fmt.Errorf("custom Stripe API base is disabled in production")
+		}
+		stripe := NewStripeProvider(secret, apiBase)
+		stripe.returnURL = strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_RETURN_URL"))
+		if stripe.returnURL != "" {
+			u, err := url.Parse(stripe.returnURL)
+			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+				return nil, fmt.Errorf("PAYMENT_STRIPE_RETURN_URL must be an HTTPS URL")
+			}
+		}
+		registry.providers[ProviderStripe] = stripe
 	}
-
-	if _, ok := providers[pn]; !ok {
-		return nil, fmt.Errorf("payment provider %q is not registered", name)
-	}
-
-	return &ProviderRegistry{
-		defaultName: pn,
-		providers:   providers,
-	}, nil
+	return registry, nil
 }
 
-// Default returns the configured primary provider.
-func (r *ProviderRegistry) Default() PaymentProvider {
-	return r.providers[r.defaultName]
-}
+func (r *ProviderRegistry) DefaultName() ProviderName { return r.defaultName }
 
-// DefaultName returns the configured provider id (stored on payment rows).
-func (r *ProviderRegistry) DefaultName() ProviderName {
-	return r.defaultName
-}
-
-// ByName returns a provider implementation or false.
 func (r *ProviderRegistry) ByName(name ProviderName) (PaymentProvider, bool) {
 	p, ok := r.providers[name]
 	return p, ok

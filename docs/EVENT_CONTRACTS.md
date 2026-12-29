@@ -1,69 +1,70 @@
-# Kafka Event Contracts — Order Saga (Single Source of Truth)
+# События Kafka при оформлении заказа
 
-Оболочка события задаётся в `internal/common/kafka/event.go`:
+[Оболочка события](../internal/common/kafka/event.go) содержит версию схемы, время возникновения, идентификаторы события и сущности, а также полезную нагрузку `data`. Поле `trace_id` необязательно.
 
 ```json
 {
-  "event_type": "...",
-  "event_id": "...",
-  "aggregate_id": "...",
-  "occurred_at": "...",
-  "data": {...},
-  "trace_id": "...",
-  "schema_version": 1
+  "event_type": "payment.captured",
+  "event_id": "28e649cd-6a78-46bf-9677-91c150586a32",
+  "aggregate_id": "990e8400-e29b-41d4-a716-446655440004",
+  "occurred_at": "2026-01-15T10:00:00Z",
+  "schema_version": 1,
+  "data": {
+    "payment_id": "990e8400-e29b-41d4-a716-446655440004",
+    "order_id": "660e8400-e29b-41d4-a716-446655440001",
+    "amount_cents": 2500,
+    "currency": "USD",
+    "status": "captured"
+  }
 }
 ```
 
----
+## События Orders в `orders.events`
 
-## 1. `orders.events` (Producer: orders-service)
+Ключ Kafka и `aggregate_id` совпадают с `order_id`. Все события содержат `order_id`, `user_id`, `total_cents` и `currency`. После создания заказа передаются также `previous_status` и, если попытка оплаты уже создана, `payment_id`.
 
-| eventType         | topic           | key / aggregate_id | Producer | data (обязательные поля)                                          | Consumer(ы)                                | Действие                                                  |
-| ----------------- | --------------- | ------------------ | -------- | ----------------------------------------------------------------- | ------------------------------------------ | --------------------------------------------------------- |
-| `order.created`   | `orders.events` | `order_id`        | orders   | `order_id`, `user_id`, `total_cents`, `items:[{product_id, qty}]`   | inventory                                  | зарезервировать склад под заказ                           |
-| `order.failed`    | `orders.events` | `order_id`        | orders   | `order_id`, `reason`                                              | inventory, reporting, notification         | inventory освобождает резервы; reporting/notify фиксируют |
-| `order.cancelled` | `orders.events` | `order_id`        | orders   | `order_id`, `reason`                                              | inventory, reporting, notification         | inventory освобождает резервы; reporting/notify фиксируют |
-| `order.confirmed` | `orders.events` | `order_id`        | orders   | `order_id`                                                        | reporting, notification *(опц. inventory)* | финализация (опц. commit резервов)                        |
+| Событие | Дополнительные поля и действие |
+| --- | --- |
+| `order.created` | В `items` передаются `product_id` и `qty`. Inventory резервирует все позиции. Reporting учитывает заказ как `pending`. |
+| `order.confirmed` | Списание подтверждено. Reporting учитывает выручку один раз, в валюте заказа за день подтверждения по UTC. |
+| `order.failed` | Поле `reason` объясняет отказ. Inventory снимает резерв. |
+| `order.cancelled` | Поле `reason` указывает причину отмены. Inventory снимает резерв. Для ранее подтверждённого заказа Reporting вычитает продажу за день её учёта. |
 
-Все события по заказу ключуются `order_id` для порядка в одной партиции Kafka.
+Notification ставит в очередь уведомления о подтверждении, отказе и отмене. Reporting изменяет выручку только по событиям заказов. Отдельный `payment.refunded` может относиться к списанию при отмене ещё не подтверждённого заказа.
 
----
+## События Inventory в `inventory.events`
 
-## 2. `inventory.events` (Producer: inventory-service)
+Ключом служит `order_id`, кроме `inventory.adjusted` с ключом `product_id`.
 
-| eventType                         | topic              | key / aggregate_id | Producer  | data (обязательные поля)                                                             | Consumer(ы)        | Действие                                    |
-| --------------------------------- | ------------------ | ------------------ | --------- | ------------------------------------------------------------------------------------ | ------------------ | ------------------------------------------- |
-| `inventory.reserved`              | `inventory.events` | `order_id`         | inventory | `order_id`, `reservations:[{reservation_id, product_id, qty}]` *(или `items`)*       | orders             | orders → authorize payment (1 раз на заказ) |
-| `inventory.insufficient`          | `inventory.events` | `order_id`         | inventory | `order_id`, `items`, `reason="insufficient_stock"`                                    | orders             | orders → `order.failed`                     |
-| `inventory.released`              | `inventory.events` | `order_id`         | inventory | `order_id`, `source_event`, `action="released_reservations"`                          | *(опц.)* reporting | отражение в отчётах                        |
-| `inventory.reservation_released` | `inventory.events` | `order_id`         | inventory | `reservation_id`, `order_id`, `product_id`, `qty`                                     | *(опц.)* reporting | освобождение 1 резерва                      |
+| Событие | Поля `data` |
+| --- | --- |
+| `inventory.adjusted` | `product_id`, `delta`, `qty` |
+| `inventory.reserved` | `order_id`, массив `reservations` с `reservation_id`, `product_id` и `qty` |
+| `inventory.insufficient` | `order_id`, массив `items` с `product_id` и `qty`, `reason=insufficient_stock` |
+| `inventory.released` | `order_id`, `source_event`, `action=released_reservations` |
+| `inventory.reservation_released` | `order_id`, `reservation_id`, `product_id`, `qty` |
 
-Важно: **ровно одно** `inventory.reserved` на заказ, иначе orders будет делать authorize/capture несколько раз.
+Inventory сохраняет решение по паре `order_id` и источника резерва. Ручные HTTP-резервы изолированы от заказов и не публикуют `inventory.reserved` или `inventory.insufficient`. Orders сверяет состав заказа с событием резерва или отказа. После полного резерва Orders сохраняет `payment_id` и команду авторизации до вызова Payments. При нехватке товара заказ переходит в `failed`.
 
----
+## События Payments в `payments.events`
 
-## 3. `payments.events` (Producer: payments-service)
+Ключ Kafka и `aggregate_id` совпадают с `payment_id`. Все события содержат `payment_id`, `order_id`, `amount_cents`, `currency` и `status`. Orders сверяет их с текущей попыткой оплаты. Токен `payment_method`, `client_secret` и URL подтверждения в Kafka не передаются.
 
-| eventType            | topic             | key / aggregate_id            | Producer | data (обязательные поля)                                       | Consumer(ы)       | Действие                   |
-| -------------------- | ----------------- | ----------------------------- | -------- | -------------------------------------------------------------- | ----------------- | -------------------------- |
-| `payment.authorized` | `payments.events` | `payment_id` *(или order_id)* | payments | `payment_id`, `order_id`, `amount_cents`, `currency`, `status` | orders, reporting | orders → capture           |
-| `payment.captured`   | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`             | orders, reporting | orders → `order.confirmed` |
-| `payment.failed`     | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`, `reason`   | orders, reporting | orders → `order.failed`    |
-| `payment.refunded`   | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`             | reporting         | отражение возврата         |
-| `payment.voided`     | `payments.events` | `payment_id`                  | payments | `payment_id`, `order_id`, `amount_cents`, `status`, `trace_id` | reporting         | отмена авторизации (hold) |
+| Событие | Статус платежа | Реакция Orders |
+| --- | --- | --- |
+| `payment.authorized` | `authorized` | Запросить списание или снять авторизацию при отмене. |
+| `payment.captured` | `captured` | Подтвердить заказ или вернуть деньги, если отмена уже началась. |
+| `payment.failed` | `failed` | Завершить заказ с отказом либо закончить начатую отмену. Поле `reason` содержит причину отказа. |
+| `payment.voided` | `voided` | Завершить отмену. Если покупатель не запрашивал отмену, заказ завершается с отказом. |
+| `payment.refunded` | `refunded` | Завершить отмену после возврата. |
+| `payment.refund_failed` | `captured` | Снять признак ожидаемой отмены. Списание сохраняется. Причина передаётся в `reason`. |
 
-Рекомендуется key=`payment_id` (платежи — отдельный агрегат). В `data` должны быть и `payment_id`, и `order_id`.
+Для обоих исходов возврата `operation_key_sha256` связывает событие с конкретной попыткой возврата. Orders применяет итоговый HTTP-ответ или событие, учитывая уже выполненные переходы. Промежуточные состояния `requires_action`, `processing` и `refund_pending` возвращаются в HTTP с кодом `202`. Для них отдельные события не публикуются. Payments получает итог через вебхук или периодическую проверку статуса.
 
----
+## Повторная доставка и DLQ
 
-## 4. Флоу саги заказа
+Изменение данных и запись события в outbox происходят в одной транзакции. После сбоя возможна повторная публикация с теми же `event_id` и `occurred_at`. Потребителю нужно распознавать дубли и проверять допустимость переходов. Между разными топиками общего порядка нет.
 
-1. Orders создаёт заказ → `order.created`
-2. Inventory получает `order.created` → резерв: успех → `inventory.reserved`, провал → `inventory.insufficient`
-3. Orders получает `inventory.reserved` → вызов payments `/authorize`, сохранение `payment_id`
-4. Payments пишет outbox → `payment.authorized`
-5. Orders получает `payment.authorized` → вызов `/capture` **по payment_id**
-6. Payments → `payment.captured`
-7. Orders → `order.confirmed`
-8. При `order.failed` / `order.cancelled` → inventory освобождает резервы и публикует `inventory.released`
-9. Отмена заказа в статусе **pending** с сохранённым `payment_id`: orders вызывает payments **`/void`** (не refund) → `payment.voided`; при статусе **confirmed** — **`/refund`**
+Новая группа читает с начала доступной истории. [Общий обработчик](../internal/common/kafka/consumer.go) делает до пяти попыток обработки с паузами 1, 2, 4 и 8 секунд. При повторяющейся ошибке он переносит исходное сообщение в `<topic>.<consumer-group>.dlq`, например `payments.events.orders-service.dlq`. Некорректный JSON попадает туда сразу. Заголовок `source_offset` хранит исходную пару `partition:offset`. Обработчик отмечает сообщение после успеха или подтверждения записи в DLQ.
+
+Потребитель сверяет тип и версию события с топиком. Например, `payment.captured` из `inventory.events` попадёт в DLQ. На брокере ограничьте право записи в каждый основной топик соответствующим сервисом. Если автоматическое создание топиков отключено, заранее создайте DLQ для каждой пары топика и группы и разрешите запись потребителю. При повторной обработке сохраните исходный ключ Kafka и `event_id`.

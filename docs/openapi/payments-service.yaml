@@ -1,346 +1,268 @@
 openapi: 3.0.3
 info:
   title: Payments Service API
-  version: 1.0.0
-  description: Payments service for processing payment operations (authorize, capture, refund)
-
+  version: 2.0.0
+  description: |
+    Internal service. Only the signed Stripe webhook is available through the gateway.
+    Send opaque payment method IDs only. Never send card data.
 servers:
   - url: http://localhost:8085
-    description: Payments service (direct)
-  - url: http://localhost:8080
-    description: API Gateway
-
+security:
+  - serviceToken: []
 paths:
+  /api/v1/payments/{id}:
+    get:
+      operationId: getPayment
+      summary: Look up the current payment state
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          $ref: '#/components/responses/Complete'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/payments/webhooks/stripe:
+    post:
+      operationId: receiveStripeWebhook
+      summary: Receive signed PaymentIntent and refund events
+      security: []
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, data]
+              properties:
+                type: { type: string }
+                data: { type: object }
+      responses:
+        '204': { description: Processed or safely ignored }
+        '400': { description: Invalid signature or event }
+        '503': { description: Retry delivery }
   /api/v1/payments/authorize:
     post:
-      summary: Authorize a payment
-      description: |
-        Authorizes a payment for an order. Behavior depends on PAYMENT_PROVIDER:
-        mock — probabilistic emulation; stripe — real Stripe PaymentIntent (manual capture).
-        For Stripe, request body must include payment_method (Stripe PaymentMethod id).
       operationId: authorizePayment
-      tags:
-        - payments
+      summary: Authorize the order amount or start an authentication challenge
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/AuthorizeRequest'
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          description: Idempotency key for request deduplication
-          required: false
-          schema:
-            type: string
       responses:
         '200':
-          description: Payment authorized successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthorizeResponse'
+          $ref: '#/components/responses/Complete'
+        '202':
+          $ref: '#/components/responses/Pending'
         '400':
-          description: Invalid request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '402':
-          description: Payment authorization declined by PSP
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
+          $ref: '#/components/responses/Declined'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unresolved'
   /api/v1/payments/capture:
     post:
-      summary: Capture a payment
-      description: Captures a previously authorized payment
       operationId: capturePayment
-      tags:
-        - payments
+      summary: Capture the full authorized amount
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CaptureRequest'
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          description: Idempotency key for request deduplication
-          required: false
-          schema:
-            type: string
+              $ref: '#/components/schemas/PaymentCommand'
       responses:
         '200':
-          description: Payment captured successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CaptureResponse'
+          $ref: '#/components/responses/Complete'
+        '202':
+          $ref: '#/components/responses/Pending'
         '400':
-          description: Invalid request or payment not in authorized status
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '402':
-          description: Payment capture declined by PSP
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+          $ref: '#/components/responses/Declined'
         '404':
-          description: Payment not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unresolved'
   /api/v1/payments/refund:
     post:
-      summary: Refund a payment
-      description: Refunds a previously captured payment
       operationId: refundPayment
-      tags:
-        - payments
+      summary: Refund the full captured amount
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/RefundRequest'
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          description: Idempotency key for request deduplication
-          required: false
-          schema:
-            type: string
+              $ref: '#/components/schemas/PaymentCommand'
       responses:
         '200':
-          description: Payment refunded successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RefundResponse'
+          $ref: '#/components/responses/Complete'
+        '202':
+          $ref: '#/components/responses/Pending'
         '400':
-          description: Invalid request or payment not in captured status
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '402':
-          description: Payment refund declined by PSP
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+          $ref: '#/components/responses/Declined'
         '404':
-          description: Payment not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unresolved'
   /api/v1/payments/void:
     post:
-      summary: Void an authorized payment
-      description: Releases an authorized-but-not-captured hold (saga compensation)
       operationId: voidPayment
-      tags:
-        - payments
+      summary: Cancel an authorization before capture
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/VoidRequest'
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          description: Idempotency key for request deduplication
-          required: false
-          schema:
-            type: string
+              $ref: '#/components/schemas/PaymentCommand'
       responses:
         '200':
-          description: Payment voided successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/VoidResponse'
+          $ref: '#/components/responses/Complete'
         '400':
-          description: Invalid request or payment not in authorized status
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Payment not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '500':
-          description: Internal server error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-  # API Gateway: `/payments` prefix is stripped before proxying to this service.
-  /payments/api/v1/payments/authorize:
-    $ref: '#/paths/~1api~1v1~1payments~1authorize'
-  /payments/api/v1/payments/capture:
-    $ref: '#/paths/~1api~1v1~1payments~1capture'
-  /payments/api/v1/payments/refund:
-    $ref: '#/paths/~1api~1v1~1payments~1refund'
-  /payments/api/v1/payments/void:
-    $ref: '#/paths/~1api~1v1~1payments~1void'
-
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unresolved'
 components:
+  securitySchemes:
+    serviceToken:
+      type: apiKey
+      in: header
+      name: X-Service-Token
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Stable key per operation and request. Reuse the same key on retries.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+  responses:
+    Complete:
+      description: Payment state
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Payment'
+    Pending:
+      description: Await customer action or provider completion
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Payment'
+    Invalid:
+      description: Invalid request or missing key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Requires service authentication
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Declined:
+      description: Provider declined the operation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Unknown payment
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: Key conflict, operation in progress or invalid state
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unresolved:
+      description: Unknown outcome. Retry with the same key and payload
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
   schemas:
+    PaymentCommand:
+      type: object
+      additionalProperties: false
+      required: [payment_id]
+      properties:
+        payment_id: { type: string, format: uuid }
     AuthorizeRequest:
       type: object
-      required:
-        - order_id
-        - amount_cents
+      additionalProperties: false
+      required: [order_id, amount_cents]
       properties:
-        order_id:
+        payment_id:
           type: string
           format: uuid
-          description: Order ID for which payment is being authorized
-        amount_cents:
-          type: integer
-          minimum: 1
-          description: Payment amount in cents
-        currency:
-          type: string
-          default: USD
-          description: Currency code (ISO 4217)
+          description: Attempt ID allocated by Orders before authorization
+        order_id: { type: string, format: uuid }
+        amount_cents: { type: integer, minimum: 1, maximum: 2147483647 }
+        currency: { type: string, default: USD, pattern: '^[A-Z]{3}$' }
         payment_method:
           type: string
-          description: |
-            Provider-specific payment instrument id (required when PAYMENT_PROVIDER=stripe; e.g. pm_...).
-
-    AuthorizeResponse:
+          maxLength: 255
+          description: Stripe PaymentMethod ID (pm_...), required for Stripe
+    Payment:
       type: object
+      required: [payment_id, order_id, amount_cents, currency, status]
       properties:
-        payment_id:
-          type: string
-          format: uuid
-        order_id:
-          type: string
-          format: uuid
-        amount_cents:
-          type: integer
-        currency:
-          type: string
+        payment_id: { type: string, format: uuid }
+        order_id: { type: string, format: uuid }
+        amount_cents: { type: integer }
+        currency: { type: string }
         status:
           type: string
-          enum: [pending, authorized, captured, failed, refunded, voided]
-
-    CaptureRequest:
-      type: object
-      required:
-        - payment_id
-      properties:
-        payment_id:
+          enum: [pending, requires_action, processing, authorized, captured, failed, refund_pending, refunded, voided]
+        client_secret:
           type: string
-          format: uuid
-          description: Payment ID to capture
-
-    CaptureResponse:
-      type: object
-      properties:
-        payment_id:
-          type: string
-          format: uuid
-        order_id:
-          type: string
-          format: uuid
-        amount_cents:
-          type: integer
-        status:
-          type: string
-          enum: [pending, authorized, captured, failed, refunded, voided]
-
-    RefundRequest:
-      type: object
-      required:
-        - payment_id
-      properties:
-        payment_id:
-          type: string
-          format: uuid
-          description: Payment ID to refund
-
-    RefundResponse:
-      type: object
-      properties:
-        payment_id:
-          type: string
-          format: uuid
-        order_id:
-          type: string
-          format: uuid
-        amount_cents:
-          type: integer
-        status:
-          type: string
-          enum: [pending, authorized, captured, failed, refunded, voided]
-
-    VoidRequest:
-      type: object
-      required:
-        - payment_id
-      properties:
-        payment_id:
-          type: string
-          format: uuid
-          description: Payment ID to void (must be in authorized status)
-
-    VoidResponse:
-      type: object
-      properties:
-        payment_id:
-          type: string
-          format: uuid
-        order_id:
-          type: string
-          format: uuid
-        amount_cents:
-          type: integer
-        status:
-          type: string
-          enum: [voided]
-
+          description: Only returned by authorize for an active customer challenge
+        next_action_url: { type: string, format: uri }
     ErrorResponse:
       type: object
+      required: [error]
       properties:
-        error:
-          type: string
-          description: Error message
-
+        error: { type: string }
+        status: { type: string, description: Current status in case of transition conflict }

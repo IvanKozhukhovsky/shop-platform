@@ -5,17 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/idempotency"
 )
 
-var tracer = otel.Tracer("payments-service")
+var (
+	tracer            = otel.Tracer("payments-service")
+	currencyCode      = regexp.MustCompile("^[A-Z]{3}$")
+	stripeMethod      = regexp.MustCompile("^pm_[a-zA-Z0-9_]{1,252}$")
+	errInvalidRequest = errors.New("invalid payment request")
+)
 
 type Service struct {
 	repo           *Repository
@@ -25,457 +32,146 @@ type Service struct {
 	registry       *ProviderRegistry
 }
 
-func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, idempotencyTTL time.Duration, registry *ProviderRegistry) *Service {
-	return &Service{
-		repo:           repo,
-		logger:         logger,
-		metrics:        metrics,
-		idempotencyTTL: idempotencyTTL,
-		registry:       registry,
-	}
+func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, ttl time.Duration, registry *ProviderRegistry) *Service {
+	return &Service{repo: repo, logger: logger, metrics: metrics, idempotencyTTL: ttl, registry: registry}
 }
 
-func (s *Service) providerForPayment(p *Payment) (PaymentProvider, error) {
-	if s.registry == nil {
-		return nil, fmt.Errorf("payment provider registry not configured")
+func (s *Service) Authorize(ctx context.Context, request *AuthorizeRequest, key string) (*AuthorizeResponse, error) {
+	req := *request
+	req.Currency = strings.ToUpper(strings.TrimSpace(req.Currency))
+	if req.Currency == "" {
+		req.Currency = "USD"
 	}
-	name := p.ProviderName
-	if name == "" {
-		name = s.registry.DefaultName()
+	req.PaymentMethod = strings.TrimSpace(req.PaymentMethod)
+	if req.OrderID == uuid.Nil || req.AmountCents <= 0 || req.AmountCents > 2147483647 || !currencyCode.MatchString(req.Currency) {
+		return nil, errInvalidRequest
 	}
-	prov, ok := s.registry.ByName(name)
-	if !ok {
-		return nil, fmt.Errorf("no payment provider registered for %q", name)
+	if len(req.PaymentMethod) > 255 {
+		return nil, errInvalidRequest
 	}
-	return prov, nil
+	resp, err := s.execute(ctx, authorize, req.PaymentID, &req, key)
+	if err != nil {
+		s.metrics.RecordAuthorizeFailure()
+	} else if !pending(resp.Status) {
+		s.metrics.RecordAuthorizeSuccess()
+	}
+	return resp, err
 }
 
-// Authorize authorizes a payment via the configured PSP.
-func (s *Service) Authorize(ctx context.Context, req *AuthorizeRequest, idempotencyKey string) (*AuthorizeResponse, error) {
-	ctx, span := tracer.Start(ctx, "payments.Authorize",
-		trace.WithAttributes(
-			attribute.String("order_id", req.OrderID.String()),
-			attribute.Int("amount_cents", req.AmountCents),
-		),
-	)
+func (s *Service) Capture(ctx context.Context, req *CaptureRequest, key string) (*CaptureResponse, error) {
+	resp, err := s.execute(ctx, capture, req.PaymentID, nil, key)
+	if err != nil {
+		s.metrics.RecordCaptureFailure()
+	} else if resp.Status == PaymentStatusCaptured {
+		s.metrics.RecordCaptureSuccess()
+	}
+	return resp, err
+}
+
+func (s *Service) Refund(ctx context.Context, req *RefundRequest, key string) (*RefundResponse, error) {
+	resp, err := s.execute(ctx, refund, req.PaymentID, nil, key)
+	if err != nil {
+		s.metrics.RecordRefundFailure()
+	} else if resp.Status == PaymentStatusRefunded {
+		s.metrics.RecordRefundSuccess()
+	}
+	return resp, err
+}
+
+func (s *Service) Void(ctx context.Context, req *VoidRequest, key string) (*VoidResponse, error) {
+	return s.execute(ctx, void, req.PaymentID, nil, key)
+}
+
+func (s *Service) execute(ctx context.Context, kind string, id uuid.UUID, req *AuthorizeRequest, key string) (*PaymentResponse, error) {
+	ctx, span := tracer.Start(ctx, "payments."+kind)
 	defer span.End()
-
-	if idempotencyKey != "" {
-		record, err := s.repo.GetIdempotencyKey(ctx, idempotencyKey)
-		if err != nil {
-			s.logger.Error("failed to get idempotency key", zap.Error(err))
-		} else if record != nil {
-			s.logger.Debug("idempotent request", zap.String("key", idempotencyKey))
-			var resp AuthorizeResponse
-			if err := json.Unmarshal(record.ResponseBody, &resp); err != nil {
-				s.logger.Error("failed to unmarshal idempotency response", zap.Error(err))
-			} else {
-				return &resp, nil
-			}
-		}
+	if strings.TrimSpace(key) == "" || len(key) > 255 || kind != authorize && id == uuid.Nil {
+		return nil, errInvalidRequest
 	}
-
-	currency := req.Currency
-	if currency == "" {
-		currency = "USD"
-	}
-
-	def := s.registry.Default()
-	if def.Name() == ProviderStripe && strings.TrimSpace(req.PaymentMethod) == "" {
-		s.metrics.RecordAuthorizeFailure()
-		span.SetStatus(codes.Error, "payment_method required")
-		return nil, ErrPaymentMethodRequired
-	}
-	payment, err := s.repo.CreatePayment(ctx, req.OrderID, req.AmountCents, currency, def.Name(), req.PaymentMethod)
+	body, err := json.Marshal(struct {
+		Kind      string
+		PaymentID uuid.UUID
+		Request   *AuthorizeRequest
+	}{kind, id, req})
 	if err != nil {
-		s.metrics.RecordAuthorizeFailure()
-		return nil, fmt.Errorf("failed to create payment: %w", err)
+		return nil, err
 	}
-
-	pIn := &ProviderAuthorizeInput{
-		InternalPaymentID: payment.ID,
-		OrderID:           req.OrderID,
-		AmountCents:       req.AmountCents,
-		Currency:          currency,
-		PaymentMethod:     req.PaymentMethod,
+	op := &operation{Key: key, Kind: kind, PaymentID: id, Hash: idempotency.HashKey(string(body))}
+	// The other worker may be about to persist our response. Wait without holding
+	// a pool connection, then ask the caller to retry if the provider is slow.
+	until := time.Now().Add(6 * time.Second)
+	for {
+		err = s.reserve(ctx, op, req, false)
+		if !errors.Is(err, errBusy) || time.Now().After(until) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-
-	authResult, err := def.Authorize(ctx, pIn)
 	if err != nil {
-		if err := s.repo.UpdatePaymentStatus(ctx, payment.ID, PaymentStatusFailed); err != nil {
-			s.logger.Error("failed to update payment status", zap.Error(err))
+		return nil, err
+	}
+	if op.Code == 0 {
+		if err := s.run(ctx, op); err != nil {
+			return nil, err
 		}
-
-		traceID := getTraceID(ctx)
-		reason := err.Error()
-		if errors.Is(err, ErrPaymentAuthorizationFailed) {
-			reason = "PSP authorization failed"
-		}
-		eventData := map[string]interface{}{
-			"payment_id":   payment.ID.String(),
-			"order_id":     payment.OrderID.String(),
-			"amount_cents": payment.AmountCents,
-			"status":       string(PaymentStatusFailed),
-			"reason":       reason,
-			"trace_id":     traceID,
-		}
-
-		if err := s.repo.SaveOutboxEvent(ctx, payment.ID, "payment.failed", eventData); err != nil {
-			s.logger.Error("failed to save outbox event", zap.Error(err))
-		}
-
-		s.metrics.RecordAuthorizeFailure()
-		span.SetStatus(codes.Error, "payment authorization failed")
-		if errors.Is(err, ErrPaymentAuthorizationFailed) {
+	}
+	if op.Code == http.StatusPaymentRequired {
+		switch kind {
+		case authorize:
 			return nil, ErrPaymentAuthorizationFailed
-		}
-		return nil, err
-	}
-
-	if authResult != nil && authResult.ProviderPaymentID != "" {
-		if err := s.repo.SetProviderTransactionID(ctx, payment.ID, authResult.ProviderPaymentID); err != nil {
-			s.metrics.RecordAuthorizeFailure()
-			return nil, fmt.Errorf("failed to persist provider reference: %w", err)
-		}
-		payment.TransactionID = authResult.ProviderPaymentID
-	}
-
-	if err := s.repo.UpdatePaymentStatus(ctx, payment.ID, PaymentStatusAuthorized); err != nil {
-		s.metrics.RecordAuthorizeFailure()
-		return nil, fmt.Errorf("failed to update payment status: %w", err)
-	}
-
-	payment.Status = PaymentStatusAuthorized
-
-	traceID := getTraceID(ctx)
-	eventData := map[string]interface{}{
-		"payment_id":   payment.ID.String(),
-		"order_id":     payment.OrderID.String(),
-		"amount_cents": payment.AmountCents,
-		"currency":     payment.Currency,
-		"status":       string(payment.Status),
-		"trace_id":     traceID,
-	}
-
-	if err := s.repo.SaveOutboxEvent(ctx, payment.ID, "payment.authorized", eventData); err != nil {
-		s.logger.Error("failed to save outbox event", zap.Error(err))
-	}
-
-	resp := &AuthorizeResponse{
-		PaymentID:   payment.ID,
-		OrderID:     payment.OrderID,
-		AmountCents: payment.AmountCents,
-		Currency:    payment.Currency,
-		Status:      payment.Status,
-	}
-
-	if idempotencyKey != "" {
-		if err := s.repo.SaveIdempotencyKey(ctx, idempotencyKey, 200, resp, s.idempotencyTTL); err != nil {
-			s.logger.Warn("failed to save idempotency key", zap.Error(err))
-		}
-	}
-
-	s.metrics.RecordAuthorizeSuccess()
-	span.SetStatus(codes.Ok, "payment authorized")
-	return resp, nil
-}
-
-// Capture captures an authorized payment
-func (s *Service) Capture(ctx context.Context, req *CaptureRequest, idempotencyKey string) (*CaptureResponse, error) {
-	ctx, span := tracer.Start(ctx, "payments.Capture",
-		trace.WithAttributes(
-			attribute.String("payment_id", req.PaymentID.String()),
-		),
-	)
-	defer span.End()
-
-	if idempotencyKey != "" {
-		record, err := s.repo.GetIdempotencyKey(ctx, idempotencyKey)
-		if err != nil {
-			s.logger.Error("failed to get idempotency key", zap.Error(err))
-		} else if record != nil {
-			s.logger.Debug("idempotent request", zap.String("key", idempotencyKey))
-			var resp CaptureResponse
-			if err := json.Unmarshal(record.ResponseBody, &resp); err != nil {
-				s.logger.Error("failed to unmarshal idempotency response", zap.Error(err))
-			} else {
-				return &resp, nil
-			}
-		}
-	}
-
-	payment, err := s.repo.GetPaymentByID(ctx, req.PaymentID)
-	if err != nil {
-		s.metrics.RecordCaptureFailure()
-		return nil, err
-	}
-
-	if payment.Status != PaymentStatusAuthorized {
-		s.metrics.RecordCaptureFailure()
-		return nil, fmt.Errorf("payment must be authorized to capture, current status: %s", payment.Status)
-	}
-
-	prov, err := s.providerForPayment(payment)
-	if err != nil {
-		s.metrics.RecordCaptureFailure()
-		return nil, err
-	}
-
-	err = prov.Capture(ctx, &ProviderCaptureInput{
-		InternalPaymentID: payment.ID,
-		ProviderPaymentID: payment.TransactionID,
-		AmountCents:       payment.AmountCents,
-		Currency:          payment.Currency,
-	})
-	if err != nil {
-		if err := s.repo.UpdatePaymentStatus(ctx, payment.ID, PaymentStatusFailed); err != nil {
-			s.logger.Error("failed to update payment status", zap.Error(err))
-		}
-
-		traceID := getTraceID(ctx)
-		reason := err.Error()
-		if errors.Is(err, ErrPaymentCaptureFailed) {
-			reason = "PSP capture failed"
-		}
-		eventData := map[string]interface{}{
-			"payment_id":   payment.ID.String(),
-			"order_id":     payment.OrderID.String(),
-			"amount_cents": payment.AmountCents,
-			"status":       string(PaymentStatusFailed),
-			"reason":       reason,
-			"trace_id":     traceID,
-		}
-
-		if err := s.repo.SaveOutboxEvent(ctx, payment.ID, "payment.failed", eventData); err != nil {
-			s.logger.Error("failed to save outbox event", zap.Error(err))
-		}
-
-		s.metrics.RecordCaptureFailure()
-		span.SetStatus(codes.Error, "payment capture failed")
-		if errors.Is(err, ErrPaymentCaptureFailed) {
+		case capture:
 			return nil, ErrPaymentCaptureFailed
-		}
-		return nil, err
-	}
-
-	if err := s.repo.UpdatePaymentStatus(ctx, payment.ID, PaymentStatusCaptured); err != nil {
-		s.metrics.RecordCaptureFailure()
-		return nil, fmt.Errorf("failed to update payment status: %w", err)
-	}
-
-	payment.Status = PaymentStatusCaptured
-
-	traceID := getTraceID(ctx)
-	eventData := map[string]interface{}{
-		"payment_id":   payment.ID.String(),
-		"order_id":     payment.OrderID.String(),
-		"amount_cents": payment.AmountCents,
-		"status":       string(payment.Status),
-		"trace_id":     traceID,
-	}
-
-	if err := s.repo.SaveOutboxEvent(ctx, payment.ID, "payment.captured", eventData); err != nil {
-		s.logger.Error("failed to save outbox event", zap.Error(err))
-	}
-
-	resp := &CaptureResponse{
-		PaymentID:   payment.ID,
-		OrderID:     payment.OrderID,
-		AmountCents: payment.AmountCents,
-		Status:      payment.Status,
-	}
-
-	if idempotencyKey != "" {
-		if err := s.repo.SaveIdempotencyKey(ctx, idempotencyKey, 200, resp, s.idempotencyTTL); err != nil {
-			s.logger.Warn("failed to save idempotency key", zap.Error(err))
-		}
-	}
-
-	s.metrics.RecordCaptureSuccess()
-	span.SetStatus(codes.Ok, "payment captured")
-	return resp, nil
-}
-
-// Refund refunds a captured payment
-func (s *Service) Refund(ctx context.Context, req *RefundRequest, idempotencyKey string) (*RefundResponse, error) {
-	ctx, span := tracer.Start(ctx, "payments.Refund",
-		trace.WithAttributes(
-			attribute.String("payment_id", req.PaymentID.String()),
-		),
-	)
-	defer span.End()
-
-	if idempotencyKey != "" {
-		record, err := s.repo.GetIdempotencyKey(ctx, idempotencyKey)
-		if err != nil {
-			s.logger.Error("failed to get idempotency key", zap.Error(err))
-		} else if record != nil {
-			s.logger.Debug("idempotent request", zap.String("key", idempotencyKey))
-			var resp RefundResponse
-			if err := json.Unmarshal(record.ResponseBody, &resp); err != nil {
-				s.logger.Error("failed to unmarshal idempotency response", zap.Error(err))
-			} else {
-				return &resp, nil
-			}
-		}
-	}
-
-	payment, err := s.repo.GetPaymentByID(ctx, req.PaymentID)
-	if err != nil {
-		s.metrics.RecordRefundFailure()
-		return nil, err
-	}
-
-	if payment.Status != PaymentStatusCaptured {
-		s.metrics.RecordRefundFailure()
-		return nil, fmt.Errorf("payment must be captured to refund, current status: %s", payment.Status)
-	}
-
-	prov, err := s.providerForPayment(payment)
-	if err != nil {
-		s.metrics.RecordRefundFailure()
-		return nil, err
-	}
-
-	err = prov.Refund(ctx, &ProviderRefundInput{
-		InternalPaymentID: payment.ID,
-		ProviderPaymentID: payment.TransactionID,
-		AmountCents:       payment.AmountCents,
-		Currency:          payment.Currency,
-	})
-	if err != nil {
-		s.metrics.RecordRefundFailure()
-		span.SetStatus(codes.Error, "payment refund failed")
-		if errors.Is(err, ErrPaymentRefundFailed) {
+		case refund:
 			return nil, ErrPaymentRefundFailed
 		}
-		return nil, err
 	}
-
-	if err := s.repo.UpdatePaymentStatus(ctx, payment.ID, PaymentStatusRefunded); err != nil {
-		s.metrics.RecordRefundFailure()
-		return nil, fmt.Errorf("failed to update payment status: %w", err)
-	}
-
-	payment.Status = PaymentStatusRefunded
-
-	traceID := getTraceID(ctx)
-	eventData := map[string]interface{}{
-		"payment_id":   payment.ID.String(),
-		"order_id":     payment.OrderID.String(),
-		"amount_cents": payment.AmountCents,
-		"status":       string(payment.Status),
-		"trace_id":     traceID,
-	}
-
-	if err := s.repo.SaveOutboxEvent(ctx, payment.ID, "payment.refunded", eventData); err != nil {
-		s.logger.Error("failed to save outbox event", zap.Error(err))
-	}
-
-	resp := &RefundResponse{
-		PaymentID:   payment.ID,
-		OrderID:     payment.OrderID,
-		AmountCents: payment.AmountCents,
-		Status:      payment.Status,
-	}
-
-	if idempotencyKey != "" {
-		if err := s.repo.SaveIdempotencyKey(ctx, idempotencyKey, 200, resp, s.idempotencyTTL); err != nil {
-			s.logger.Warn("failed to save idempotency key", zap.Error(err))
-		}
-	}
-
-	s.metrics.RecordRefundSuccess()
-	span.SetStatus(codes.Ok, "payment refunded")
-	return resp, nil
+	return &op.Response, nil
 }
 
-// Void releases an authorized hold before capture (saga compensation).
-func (s *Service) Void(ctx context.Context, req *VoidRequest, idempotencyKey string) (*VoidResponse, error) {
-	ctx, span := tracer.Start(ctx, "payments.Void",
-		trace.WithAttributes(attribute.String("payment_id", req.PaymentID.String())),
-	)
-	defer span.End()
-
-	if idempotencyKey != "" {
-		record, err := s.repo.GetIdempotencyKey(ctx, idempotencyKey)
+func (s *Service) run(ctx context.Context, op *operation) (err error) {
+	defer func() {
 		if err != nil {
-			s.logger.Error("failed to get idempotency key", zap.Error(err))
-		} else if record != nil {
-			s.logger.Debug("idempotent request", zap.String("key", idempotencyKey))
-			var resp VoidResponse
-			if err := json.Unmarshal(record.ResponseBody, &resp); err != nil {
-				s.logger.Error("failed to unmarshal idempotency response", zap.Error(err))
-			} else {
-				return &resp, nil
-			}
+			s.release(op)
 		}
+	}()
+	p := op.Payment
+	prov, ok := s.registry.ByName(p.ProviderName)
+	if !ok {
+		return fmt.Errorf("no registered payment provider %q", p.ProviderName)
 	}
-
-	payment, err := s.repo.GetPaymentByID(ctx, req.PaymentID)
-	if err != nil {
-		return nil, err
+	input := &ProviderInput{OperationID: op.ID, InternalPaymentID: p.ID, OrderID: p.OrderID,
+		AmountCents: p.AmountCents, Currency: p.Currency, ProviderPaymentID: p.TransactionID, PaymentMethod: p.PaymentMethod}
+	var result *ProviderResult
+	switch op.Kind {
+	case authorize:
+		result, err = prov.Authorize(ctx, input)
+	case capture:
+		result, err = prov.Capture(ctx, input)
+	case refund:
+		result, err = prov.Refund(ctx, input)
+	case void:
+		result, err = prov.Void(ctx, input)
+	default:
+		return errInvalidRequest
 	}
-
-	if payment.Status != PaymentStatusAuthorized {
-		return nil, fmt.Errorf("payment must be authorized to void, current status: %s", payment.Status)
-	}
-
-	prov, err := s.providerForPayment(payment)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := prov.Void(ctx, &ProviderVoidInput{
-		InternalPaymentID: payment.ID,
-		ProviderPaymentID: payment.TransactionID,
-	}); err != nil {
-		return nil, err
-	}
-
-	if err := s.repo.UpdatePaymentStatus(ctx, payment.ID, PaymentStatusVoided); err != nil {
-		return nil, fmt.Errorf("failed to update payment status: %w", err)
-	}
-	payment.Status = PaymentStatusVoided
-
-	traceID := getTraceID(ctx)
-	eventData := map[string]interface{}{
-		"payment_id":   payment.ID.String(),
-		"order_id":     payment.OrderID.String(),
-		"amount_cents": payment.AmountCents,
-		"status":       string(payment.Status),
-		"trace_id":     traceID,
-	}
-	if err := s.repo.SaveOutboxEvent(ctx, payment.ID, "payment.voided", eventData); err != nil {
-		s.logger.Error("failed to save outbox event", zap.Error(err))
-	}
-
-	resp := &VoidResponse{
-		PaymentID:   payment.ID,
-		OrderID:     payment.OrderID,
-		AmountCents: payment.AmountCents,
-		Status:      payment.Status,
-	}
-	if idempotencyKey != "" {
-		if err := s.repo.SaveIdempotencyKey(ctx, idempotencyKey, 200, resp, s.idempotencyTTL); err != nil {
-			s.logger.Warn("failed to save idempotency key", zap.Error(err))
+	declined := errors.Is(err, ErrPaymentAuthorizationFailed) || errors.Is(err, ErrPaymentCaptureFailed) || errors.Is(err, ErrPaymentRefundFailed)
+	if declined {
+		result = &ProviderResult{Status: PaymentStatusFailed}
+		if op.Kind == refund {
+			result.Status = PaymentStatusCaptured
 		}
+	} else if err != nil {
+		return err
 	}
-
-	span.SetStatus(codes.Ok, "payment voided")
-	return resp, nil
-}
-
-func getTraceID(ctx context.Context) string {
-	span := trace.SpanFromContext(ctx)
-	if !span.IsRecording() {
-		return ""
+	if result == nil || result.Status == "" {
+		return errors.New("provider returned no payment status")
 	}
-
-	spanContext := span.SpanContext()
-	if !spanContext.IsValid() {
-		return ""
-	}
-
-	return spanContext.TraceID().String()
+	// Even if Orders disconnected, commit an observed provider outcome.
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.complete(finish, op, result, declined)
 }

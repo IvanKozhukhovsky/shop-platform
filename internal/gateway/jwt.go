@@ -50,7 +50,7 @@ func (v *JWTValidator) ValidateToken(tokenString string) (*Claims, error) {
 	}
 
 	claims, ok := token.Claims.(*Claims)
-	if !ok || !token.Valid {
+	if !ok || !token.Valid || claims.UserID == uuid.Nil {
 		return nil, ErrInvalidToken
 	}
 

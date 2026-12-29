@@ -52,6 +52,42 @@ func main() {
 		}()
 	}
 
+	r := newRouter(cfg, log, serviceName)
+
+	// Start server
+	srv := &http.Server{
+		Addr:         ":" + cfg.Port,
+		Handler:      r,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	go func() {
+		log.Info("api-gateway started", zap.String("addr", srv.Addr))
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatal("server failed", zap.Error(err))
+		}
+	}()
+
+	// Graceful shutdown
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	log.Info("shutting down api-gateway")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Error("server shutdown error", zap.Error(err))
+	}
+
+	log.Info("api-gateway stopped")
+}
+
+func newRouter(cfg *gateway.Config, log *zap.Logger, serviceName string) http.Handler {
 	// Initialize JWT validator
 	jwtValidator := gateway.NewJWTValidator(cfg.JWTSecret, log)
 
@@ -74,12 +110,12 @@ func main() {
 		log.Fatal("failed to create inventory proxy", zap.Error(err))
 	}
 
-	ordersProxy, err := gateway.NewProxy(cfg.Services.Orders, log)
+	ordersProxy, err := gateway.NewOrdersProxy(cfg.Services.Orders, cfg.OrdersServiceToken, log)
 	if err != nil {
 		log.Fatal("failed to create orders proxy", zap.Error(err))
 	}
 
-	paymentsProxy, err := gateway.NewProxy(cfg.Services.Payments, log)
+	paymentsProxy, err := gateway.NewStripeWebhookProxy(cfg.Services.Payments, log)
 	if err != nil {
 		log.Fatal("failed to create payments proxy", zap.Error(err))
 	}
@@ -135,8 +171,12 @@ func main() {
 
 	// Public routes (no JWT required)
 	r.Route("/auth", func(r chi.Router) {
-		r.Mount("/", authProxy.RoutePrefix("/auth"))
+		r.Mount("/", authProxy)
 	})
+
+	// Payments verifies the signature over the original body. Payment commands
+	// are internal and must never be mounted on the public router.
+	r.Post("/api/v1/payments/webhooks/stripe", paymentsProxy.ServeHTTP)
 
 	// Protected routes (require JWT)
 	r.Group(func(r chi.Router) {
@@ -174,14 +214,6 @@ func main() {
 			r.Mount("/", ordersProxy)
 		})
 
-		r.Route("/payments", func(r chi.Router) {
-			r.Mount("/", paymentsProxy.RoutePrefix("/payments"))
-		})
-
-		r.Route("/api/v1/payments", func(r chi.Router) {
-			r.Mount("/", paymentsProxy)
-		})
-
 		r.Route("/notifications", func(r chi.Router) {
 			r.Mount("/", notificationsProxy.RoutePrefix("/notifications"))
 		})
@@ -199,35 +231,5 @@ func main() {
 		})
 	})
 
-	// Start server
-	srv := &http.Server{
-		Addr:         ":" + cfg.Port,
-		Handler:      r,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
-
-	go func() {
-		log.Info("api-gateway started", zap.String("addr", srv.Addr))
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatal("server failed", zap.Error(err))
-		}
-	}()
-
-	// Graceful shutdown
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	log.Info("shutting down api-gateway")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Error("server shutdown error", zap.Error(err))
-	}
-
-	log.Info("api-gateway stopped")
+	return r
 }

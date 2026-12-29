@@ -26,6 +26,7 @@ const (
 
 // Delivery представляет запись о доставке уведомления
 type Delivery struct {
+	claimID     uuid.UUID
 	ID          uuid.UUID              `json:"id"`
 	Type        DeliveryType           `json:"type"`
 	EventType   string                 `json:"event_type"`

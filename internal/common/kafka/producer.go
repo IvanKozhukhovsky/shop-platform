@@ -57,6 +57,15 @@ func (p *Producer) Publish(ctx context.Context, topic, aggregateID, eventType st
 		return err
 	}
 
+	return p.PublishEvent(ctx, topic, event)
+}
+
+// PublishEvent preserves the identity and timestamp of a durable outbox event across retries.
+func (p *Producer) PublishEvent(ctx context.Context, topic string, event *Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	eventType, aggregateID, traceID := event.EventType, event.AggregateID, event.TraceID
 	eventBytes, err := event.ToJSON()
 	if err != nil {
 		return err

@@ -17,20 +17,53 @@ type Proxy struct {
 }
 
 func NewProxy(targetURL string, logger *zap.Logger) (*Proxy, error) {
+	return newProxy(targetURL, logger, nil)
+}
+
+// NewOrdersProxy forwards the identity set by JWT middleware on protected routes.
+func NewOrdersProxy(targetURL, token string, logger *zap.Logger) (*Proxy, error) {
+	return newProxy(targetURL, logger, func(r *httputil.ProxyRequest) {
+		r.Out.Header.Set("X-User-ID", r.In.Header.Get("X-User-ID"))
+		r.Out.Header.Set("X-User-Role", r.In.Header.Get("X-User-Role"))
+		r.Out.Header.Del("Authorization")
+		r.Out.Header.Del("Cookie")
+		if token != "" {
+			r.Out.Header.Set("X-Service-Token", token)
+		}
+	})
+}
+
+// NewStripeWebhookProxy forwards only the signed payload and its protocol headers.
+func NewStripeWebhookProxy(targetURL string, logger *zap.Logger) (*Proxy, error) {
+	return newProxy(targetURL, logger, func(r *httputil.ProxyRequest) {
+		r.Out.Header = make(http.Header)
+		for _, name := range []string{"Content-Type", "Stripe-Signature"} {
+			for _, value := range r.In.Header.Values(name) {
+				r.Out.Header.Add(name, value)
+			}
+		}
+		r.Out.Trailer = nil
+		r.Out.URL.RawQuery = ""
+	})
+}
+
+func newProxy(targetURL string, logger *zap.Logger, rewrite func(*httputil.ProxyRequest)) (*Proxy, error) {
 	target, err := url.Parse(targetURL)
 	if err != nil {
 		return nil, err
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(target)
-
-	// Modify request
-	originalDirector := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		originalDirector(req)
-
-		// Preserve original host header if needed
-		req.Host = target.Host
+	// Rewrite runs after removing hop-by-hop headers, so a caller cannot
+	// suppress a trusted header by naming it in the Connection header.
+	proxy := &httputil.ReverseProxy{}
+	proxy.Rewrite = func(r *httputil.ProxyRequest) {
+		r.SetURL(target)
+		r.SetXForwarded()
+		req := r.Out
+		req.Header.Del("X-Service-Token")
+		if rewrite != nil {
+			rewrite(r)
+		}
 
 		// Preserve X-Request-ID and trace_id
 		requestID := req.Header.Get("X-Request-ID")

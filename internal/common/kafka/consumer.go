@@ -3,6 +3,8 @@ package kafka
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,8 +18,27 @@ import (
 
 // ConsumerGroupHandler handles Kafka consumer group messages
 type ConsumerGroupHandler struct {
+	deadLetter   func(*sarama.ConsumerMessage) error
 	eventHandler func(ctx context.Context, event *Event) error
 	logger       *zap.Logger
+}
+
+// Route by the broker's topic, not by an untrusted field in the payload.
+// A publisher of inventory updates must not be able to confirm a payment.
+func validEnvelope(topic string, event *Event) bool {
+	var prefix string
+	switch topic {
+	case "orders.events":
+		prefix = "order."
+	case "inventory.events":
+		prefix = "inventory."
+	case "payments.events":
+		prefix = "payment."
+	default:
+		return true
+	}
+	return event.SchemaVersion == 1 && event.EventID != "" && event.AggregateID != "" &&
+		!event.OccurredAt.IsZero() && strings.HasPrefix(event.EventType, prefix)
 }
 
 // NewConsumerGroupHandler creates a new consumer group handler
@@ -49,14 +70,16 @@ func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 			}
 
 			var event Event
-			if err := json.Unmarshal(message.Value, &event); err != nil {
-				h.logger.Error("failed to unmarshal event",
+			if err := json.Unmarshal(message.Value, &event); err != nil || !validEnvelope(message.Topic, &event) {
+				h.logger.Error("invalid event or source topic",
 					zap.Error(err),
 					zap.String("topic", message.Topic),
 					zap.Int32("partition", message.Partition),
 					zap.Int64("offset", message.Offset),
 				)
-				// Do not mark — let broker retry or DLQ handle
+				if err := h.quarantine(session, message); err != nil {
+					return err
+				}
 				continue
 			}
 
@@ -66,7 +89,7 @@ func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 				carrier[string(header.Key)] = string(header.Value)
 			}
 
-			ctx := otel.GetTextMapPropagator().Extract(context.Background(), carrier)
+			ctx := otel.GetTextMapPropagator().Extract(session.Context(), carrier)
 
 			// Create span for Kafka consumption
 			ctx, span := tracer.Start(ctx, "kafka.consume",
@@ -80,26 +103,20 @@ func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 				),
 			)
 
-			if err := h.eventHandler(ctx, &event); err != nil {
-				span.RecordError(err)
-				h.logger.Error("failed to handle event",
-					zap.Error(err),
-					zap.String("event_type", event.EventType),
-					zap.String("event_id", event.EventID),
-					zap.String("aggregate_id", event.AggregateID),
-					zap.String("topic", message.Topic),
-				)
-				// Do not mark — event will be retried; add DLQ + retry limit in production
+			// Do not advance the partition past a failed message. Commit only after
+			// processing succeeds or the original has been durably quarantined.
+			err := h.process(ctx, &event)
+			span.End()
+			if err != nil {
+				if session.Context().Err() != nil {
+					return nil
+				}
+				if err := h.quarantine(session, message); err != nil {
+					return err
+				}
 			} else {
-				h.logger.Debug("event processed successfully",
-					zap.String("event_type", event.EventType),
-					zap.String("event_id", event.EventID),
-					zap.String("topic", message.Topic),
-				)
 				session.MarkMessage(message, "")
 			}
-
-			span.End()
 
 		case <-session.Context().Done():
 			return nil
@@ -107,8 +124,51 @@ func (h *ConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 	}
 }
 
+func (h *ConsumerGroupHandler) process(ctx context.Context, event *Event) error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second << (attempt - 1)):
+			}
+		}
+		err = h.eventHandler(ctx, event)
+		if err == nil {
+			return nil
+		}
+		trace.SpanFromContext(ctx).RecordError(err)
+		h.logger.Error("failed to handle event", zap.Error(err), zap.String("event_id", event.EventID), zap.Int("attempt", attempt+1))
+	}
+	return err
+}
+
+func (h *ConsumerGroupHandler) quarantine(session sarama.ConsumerGroupSession, message *sarama.ConsumerMessage) error {
+	if h.deadLetter == nil {
+		return fmt.Errorf("no dead-letter producer for %s", message.Topic)
+	}
+	for session.Context().Err() == nil {
+		if err := h.deadLetter(message); err == nil {
+			h.logger.Error("quarantined kafka message", zap.String("topic", message.Topic), zap.Int64("offset", message.Offset))
+			session.MarkMessage(message, "quarantined")
+			return nil
+		} else {
+			h.logger.Error("dead-letter delivery failed", zap.Error(err))
+		}
+		select {
+		case <-session.Context().Done():
+			return nil
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return nil
+}
+
 // Consumer wraps sarama consumer group
 type Consumer struct {
+	deadLetters   sarama.SyncProducer
+	groupID       string
 	consumerGroup sarama.ConsumerGroup
 	logger        *zap.Logger
 	wg            sync.WaitGroup
@@ -119,7 +179,7 @@ func NewConsumer(brokers []string, groupID string, logger *zap.Logger) (*Consume
 	config := sarama.NewConfig()
 	config.Version = sarama.V2_8_0_0                                                                             // Use version compatible with Kafka 7.6.0 (broker auto-detects actual version)
 	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRange()} // Range strategy for better distribution
-	config.Consumer.Offsets.Initial = sarama.OffsetNewest                                                        // Start from newest for new consumers
+	config.Consumer.Offsets.Initial = sarama.OffsetOldest                                                        // Include events produced before first startup
 	config.Consumer.Return.Errors = true
 	config.Consumer.Offsets.AutoCommit.Enable = true
 	config.Consumer.Offsets.AutoCommit.Interval = 1 * time.Second
@@ -129,7 +189,19 @@ func NewConsumer(brokers []string, groupID string, logger *zap.Logger) (*Consume
 		return nil, err
 	}
 
+	producerConfig := sarama.NewConfig()
+	producerConfig.Version = config.Version
+	producerConfig.Producer.RequiredAcks = sarama.WaitForAll
+	producerConfig.Producer.Return.Successes = true
+	deadLetters, err := sarama.NewSyncProducer(brokers, producerConfig)
+	if err != nil {
+		if closeErr := consumerGroup.Close(); closeErr != nil {
+			logger.Warn("consumer close failed", zap.Error(closeErr))
+		}
+		return nil, err
+	}
 	return &Consumer{
+		deadLetters: deadLetters, groupID: groupID,
 		consumerGroup: consumerGroup,
 		logger:        logger,
 	}, nil
@@ -137,6 +209,14 @@ func NewConsumer(brokers []string, groupID string, logger *zap.Logger) (*Consume
 
 // Consume starts consuming from topics with the given handler
 func (c *Consumer) Consume(ctx context.Context, topics []string, handler *ConsumerGroupHandler) error {
+	handler.deadLetter = func(msg *sarama.ConsumerMessage) error {
+		_, _, err := c.deadLetters.SendMessage(&sarama.ProducerMessage{
+			Topic: msg.Topic + "." + c.groupID + ".dlq",
+			Key:   sarama.ByteEncoder(msg.Key), Value: sarama.ByteEncoder(msg.Value),
+			Headers: []sarama.RecordHeader{{Key: []byte("source_offset"), Value: []byte(fmt.Sprintf("%d:%d", msg.Partition, msg.Offset))}},
+		})
+		return err
+	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
@@ -161,7 +241,10 @@ func (c *Consumer) Consume(ctx context.Context, topics []string, handler *Consum
 			select {
 			case <-ctx.Done():
 				return
-			case err := <-c.consumerGroup.Errors():
+			case err, ok := <-c.consumerGroup.Errors():
+				if !ok {
+					return
+				}
 				if err != nil {
 					c.logger.Error("consumer group error",
 						zap.Error(err),
@@ -177,5 +260,9 @@ func (c *Consumer) Consume(ctx context.Context, topics []string, handler *Consum
 // Close closes the consumer
 func (c *Consumer) Close() error {
 	c.wg.Wait()
-	return c.consumerGroup.Close()
+	err := c.consumerGroup.Close()
+	if closeErr := c.deadLetters.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }

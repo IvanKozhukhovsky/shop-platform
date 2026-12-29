@@ -1,385 +1,317 @@
 package inventory
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/idempotency"
 )
 
 var (
 	ErrStockNotFound       = errors.New("stock not found")
 	ErrReservationNotFound = errors.New("reservation not found")
 	ErrInsufficientStock   = errors.New("insufficient stock")
-	ErrInvalidQuantity     = errors.New("invalid quantity")
+	ErrInvalidQuantity     = errors.New("invalid order, product or quantity")
+	ErrRequestConflict     = errors.New("request does not match previous operation")
+	ErrOrderReleased       = errors.New("reservation already released")
+)
+
+type reservationSource string
+
+const (
+	manualReservation reservationSource = "manual"
+	ordersReservation reservationSource = "orders"
 )
 
 type Repository struct {
-	db     *pgxpool.Pool
-	logger *zap.Logger
+	db *pgxpool.Pool
 }
 
-func NewRepository(db *pgxpool.Pool, logger *zap.Logger) *Repository {
-	return &Repository{
-		db:     db,
-		logger: logger,
-	}
+func NewRepository(db *pgxpool.Pool, _ *zap.Logger) *Repository {
+	return &Repository{db: db}
 }
 
-// GetStock gets stock quantity for a product
 func (r *Repository) GetStock(ctx context.Context, productID uuid.UUID) (*Stock, error) {
 	var stock Stock
-	err := r.db.QueryRow(
-		ctx,
-		`SELECT product_id, qty, updated_at FROM stocks WHERE product_id = $1`,
-		productID,
+	err := r.db.QueryRow(ctx,
+		`SELECT product_id, qty, updated_at FROM inventory.stocks WHERE product_id = $1`, productID,
 	).Scan(&stock.ProductID, &stock.Qty, &stock.UpdatedAt)
-
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrStockNotFound
-		}
-		return nil, err
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrStockNotFound
 	}
-
-	return &stock, nil
+	return &stock, err
 }
 
-// AdjustStock adjusts stock quantity atomically
-func (r *Repository) AdjustStock(ctx context.Context, productID uuid.UUID, delta int) (*Stock, error) {
-	var stock Stock
-
-	// Use INSERT ... ON CONFLICT to handle both insert and update
-	query := `
-		INSERT INTO stocks (product_id, qty, updated_at)
-		VALUES ($1, GREATEST(0, $2), NOW())
-		ON CONFLICT (product_id) DO UPDATE
-		SET qty = GREATEST(0, stocks.qty + $2),
-		    updated_at = NOW()
-		RETURNING product_id, qty, updated_at
-	`
-
-	err := r.db.QueryRow(ctx, query, productID, delta).Scan(
-		&stock.ProductID,
-		&stock.Qty,
-		&stock.UpdatedAt,
-	)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &stock, nil
-}
-
-// CreateReservation creates a new reservation
-func (r *Repository) CreateReservation(ctx context.Context, orderID, productID uuid.UUID, qty int) (*Reservation, error) {
-	if qty <= 0 {
-		return nil, ErrInvalidQuantity
-	}
-
-	var reservation Reservation
-	err := r.db.QueryRow(
-		ctx,
-		`INSERT INTO reservations (order_id, product_id, qty, status, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, NOW(), NOW())
-		 RETURNING id, order_id, product_id, qty, status, created_at, updated_at`,
-		orderID, productID, qty, ReservationStatusReserved,
-	).Scan(
-		&reservation.ID,
-		&reservation.OrderID,
-		&reservation.ProductID,
-		&reservation.Qty,
-		&reservation.Status,
-		&reservation.CreatedAt,
-		&reservation.UpdatedAt,
-	)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &reservation, nil
-}
-
-// GetReservation gets a reservation by ID
-func (r *Repository) GetReservation(ctx context.Context, id uuid.UUID) (*Reservation, error) {
-	var reservation Reservation
-	err := r.db.QueryRow(
-		ctx,
-		`SELECT id, order_id, product_id, qty, status, created_at, updated_at
-		 FROM reservations WHERE id = $1`,
-		id,
-	).Scan(
-		&reservation.ID,
-		&reservation.OrderID,
-		&reservation.ProductID,
-		&reservation.Qty,
-		&reservation.Status,
-		&reservation.CreatedAt,
-		&reservation.UpdatedAt,
-	)
-
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrReservationNotFound
-		}
-		return nil, err
-	}
-
-	return &reservation, nil
-}
-
-// GetReservationsByOrderID gets all reservations for an order
-func (r *Repository) GetReservationsByOrderID(ctx context.Context, orderID uuid.UUID) ([]*Reservation, error) {
-	rows, err := r.db.Query(
-		ctx,
-		`SELECT id, order_id, product_id, qty, status, created_at, updated_at
-		 FROM reservations WHERE order_id = $1`,
-		orderID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var reservations []*Reservation
-	for rows.Next() {
-		var reservation Reservation
-		if err := rows.Scan(
-			&reservation.ID,
-			&reservation.OrderID,
-			&reservation.ProductID,
-			&reservation.Qty,
-			&reservation.Status,
-			&reservation.CreatedAt,
-			&reservation.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		reservations = append(reservations, &reservation)
-	}
-
-	return reservations, rows.Err()
-}
-
-// ReleaseReservation releases a reservation and returns stock
-func (r *Repository) ReleaseReservation(ctx context.Context, id uuid.UUID) error {
-	// Get reservation first
-	reservation, err := r.GetReservation(ctx, id)
-	if err != nil {
-		return err
-	}
-
-	// Only release if it's currently reserved
-	if reservation.Status != ReservationStatusReserved {
-		return nil // Already released or committed
-	}
-
-	// Start transaction
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			r.logger.Warn("tx rollback failed",
-				zap.Error(rbErr),
-			)
-		}
-	}()
-
-	// Update reservation status
-	_, err = tx.Exec(
-		ctx,
-		`UPDATE reservations SET status = $1, updated_at = NOW() WHERE id = $2`,
-		ReservationStatusReleased, id,
-	)
-	if err != nil {
-		return err
-	}
-
-	// Return stock
-	_, err = tx.Exec(
-		ctx,
-		`UPDATE stocks SET qty = qty + $1, updated_at = NOW() WHERE product_id = $2`,
-		reservation.Qty, reservation.ProductID,
-	)
-	if err != nil {
-		return err
-	}
-
-	return tx.Commit(ctx)
-}
-
-// ReserveStockAtomically reserves stock in a transaction
-func (r *Repository) ReserveStockAtomically(ctx context.Context, productID uuid.UUID, qty int) error {
-	if qty <= 0 {
-		return ErrInvalidQuantity
-	}
-
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			r.logger.Warn("tx rollback failed",
-				zap.Error(rbErr),
-			)
-		}
-	}()
-
-	// Check and reserve stock
-	var currentQty int
-	err = tx.QueryRow(
-		ctx,
-		`SELECT qty FROM stocks WHERE product_id = $1 FOR UPDATE`,
-		productID,
-	).Scan(&currentQty)
-
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Create stock with 0 quantity if doesn't exist
-			_, err = tx.Exec(
-				ctx,
-				`INSERT INTO stocks (product_id, qty, updated_at) VALUES ($1, 0, NOW())`,
-				productID,
-			)
+// The key, stock change, response and event commit together. A concurrent
+// caller waits on the unique key and replays only a matching request.
+func (r *Repository) mutate(ctx context.Context, key string, request, response any, fn func(pgx.Tx) error) error {
+	var rejection error
+	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		hash := idempotency.HashKey(key)
+		if key != "" {
+			data, err := json.Marshal(request)
 			if err != nil {
 				return err
 			}
-			currentQty = 0
-		} else {
-			return err
-		}
-	}
-
-	if currentQty < qty {
-		return ErrInsufficientStock
-	}
-
-	// Decrease stock
-	_, err = tx.Exec(
-		ctx,
-		`UPDATE stocks SET qty = qty - $1, updated_at = NOW() WHERE product_id = $2`,
-		qty, productID,
-	)
-	if err != nil {
-		return err
-	}
-
-	return tx.Commit(ctx)
-}
-
-// ReserveStockForOrder reserves stock for multiple products in an order
-func (r *Repository) ReserveStockForOrder(ctx context.Context, orderID uuid.UUID, items []ReservationItemRequest) ([]*Reservation, error) {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			r.logger.Warn("tx rollback failed",
-				zap.Error(rbErr),
-			)
-		}
-	}()
-
-	var reservations []*Reservation
-
-	for _, item := range items {
-		// Check and reserve stock for this product
-		var currentQty int
-		err = tx.QueryRow(
-			ctx,
-			`SELECT qty FROM stocks WHERE product_id = $1 FOR UPDATE`,
-			item.ProductID,
-		).Scan(&currentQty)
-
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				// Create stock with 0 quantity if doesn't exist
-				_, err = tx.Exec(
-					ctx,
-					`INSERT INTO stocks (product_id, qty, updated_at) VALUES ($1, 0, NOW())`,
-					item.ProductID,
-				)
-				if err != nil {
-					return nil, err
+			reqHash := idempotency.HashKey(string(data))
+			tag, err := tx.Exec(ctx, `
+				INSERT INTO inventory.idempotency_keys (key, key_hash, request_hash, expires_at)
+				VALUES ($1, $2, $3, NOW() + interval '24 hours')
+				ON CONFLICT (key_hash) DO UPDATE SET request_hash = EXCLUDED.request_hash,
+				    created_at = NOW(), expires_at = EXCLUDED.expires_at, response = NULL, status = 'processing'
+				WHERE idempotency_keys.expires_at <= NOW()`, key, hash, reqHash)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				var storedHash, status string
+				var cached []byte
+				if err := tx.QueryRow(ctx, `
+					SELECT COALESCE(request_hash, ''), status, response FROM inventory.idempotency_keys
+					WHERE key_hash = $1`, hash).Scan(&storedHash, &status, &cached); err != nil {
+					return err
 				}
-				currentQty = 0
-			} else {
-				return nil, err
+				if storedHash != reqHash || status == "processing" {
+					return ErrRequestConflict
+				}
+				if status == "failed" {
+					rejection = ErrInsufficientStock
+					return nil
+				}
+				return json.Unmarshal(cached, response)
 			}
 		}
 
-		if currentQty < item.Qty {
-			return nil, ErrInsufficientStock
+		status := "completed"
+		if err := fn(tx); err != nil {
+			if !errors.Is(err, ErrInsufficientStock) {
+				return err
+			}
+			// A rejected reservation is a durable decision, including for retries.
+			rejection, status = err, "failed"
 		}
-
-		// Decrease stock
-		_, err = tx.Exec(
-			ctx,
-			`UPDATE stocks SET qty = qty - $1, updated_at = NOW() WHERE product_id = $2`,
-			item.Qty, item.ProductID,
-		)
+		if key == "" {
+			return nil
+		}
+		data, err := json.Marshal(response)
 		if err != nil {
-			return nil, err
+			return err
 		}
-
-		// Create reservation
-		var reservation Reservation
-		err = tx.QueryRow(
-			ctx,
-			`INSERT INTO reservations (order_id, product_id, qty, status, created_at, updated_at)
-			 VALUES ($1, $2, $3, $4, NOW(), NOW())
-			 RETURNING id, order_id, product_id, qty, status, created_at, updated_at`,
-			orderID, item.ProductID, item.Qty, ReservationStatusReserved,
-		).Scan(
-			&reservation.ID,
-			&reservation.OrderID,
-			&reservation.ProductID,
-			&reservation.Qty,
-			&reservation.Status,
-			&reservation.CreatedAt,
-			&reservation.UpdatedAt,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		reservations = append(reservations, &reservation)
+		_, err = tx.Exec(ctx, `UPDATE inventory.idempotency_keys SET response = $1, status = $2 WHERE key_hash = $3`,
+			data, status, hash)
+		return err
+	})
+	if err != nil {
+		return err
 	}
+	return rejection
+}
 
-	if err := tx.Commit(ctx); err != nil {
+func (r *Repository) AdjustStock(ctx context.Context, req *AdjustStockRequest, key, traceID string) (*AdjustStockResponse, error) {
+	var response AdjustStockResponse
+	err := r.mutate(ctx, key, req, &response, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO inventory.stocks (product_id, qty) VALUES ($1, GREATEST(0, $2))
+			ON CONFLICT (product_id) DO UPDATE
+			SET qty = GREATEST(0, stocks.qty + $2), updated_at = NOW()
+			RETURNING product_id, qty`, req.ProductID, req.Delta).Scan(&response.ProductID, &response.Qty)
+		if err != nil {
+			return err
+		}
+		return enqueue(ctx, tx, req.ProductID, "inventory.adjusted", traceID, map[string]any{
+			"product_id": req.ProductID, "delta": req.Delta, "qty": response.Qty,
+		})
+	})
+	if err != nil {
 		return nil, err
 	}
+	return &response, nil
+}
 
+// Aggregate repeated products before checking availability. All transactions
+// lock stocks in the same order, including orders with reversed input lines.
+func normalizeItems(items []ReservationItemRequest) ([]ReservationItemRequest, error) {
+	if len(items) == 0 {
+		return nil, ErrInvalidQuantity
+	}
+	quantities := make(map[uuid.UUID]int, len(items))
+	for _, item := range items {
+		if item.ProductID == uuid.Nil || item.Qty <= 0 || item.Qty > math.MaxInt32-quantities[item.ProductID] {
+			return nil, ErrInvalidQuantity
+		}
+		quantities[item.ProductID] += item.Qty
+	}
+	result := make([]ReservationItemRequest, 0, len(quantities))
+	for id, qty := range quantities {
+		result = append(result, ReservationItemRequest{ProductID: id, Qty: qty})
+	}
+	slices.SortFunc(result, func(a, b ReservationItemRequest) int {
+		return bytes.Compare(a.ProductID[:], b.ProductID[:])
+	})
+	return result, nil
+}
+
+func (r *Repository) reserveStock(ctx context.Context, source reservationSource, req *CreateReservationRequest, key, traceID string) ([]*ReservationResponse, error) {
+	if req.OrderID == uuid.Nil {
+		return nil, ErrInvalidQuantity
+	}
+	items, err := normalizeItems(req.Items)
+	if err != nil {
+		return nil, err
+	}
+	orderID := req.OrderID
+	var reservations []*ReservationResponse
+	err = r.mutate(ctx, key, CreateReservationRequest{OrderID: orderID, Items: items}, &reservations, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO inventory.reservation_orders (order_id, source, items, outcome) VALUES ($1, $2, $3, 'reserved')
+			ON CONFLICT (order_id, source) DO NOTHING`, orderID, source, items)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			var outcome string
+			var matches bool
+			err := tx.QueryRow(ctx, `SELECT outcome, items = $3 FROM inventory.reservation_orders
+				WHERE order_id = $1 AND source = $2 FOR UPDATE`, orderID, source, items).Scan(&outcome, &matches)
+			if err != nil {
+				return err
+			}
+			switch {
+			case outcome == "released":
+				return ErrOrderReleased
+			case !matches:
+				return ErrRequestConflict
+			case outcome == "insufficient":
+				return ErrInsufficientStock
+			}
+			rows, err := tx.Query(ctx, `SELECT id, order_id, product_id, qty, status, created_at, updated_at
+				FROM inventory.reservations WHERE order_id = $1 AND source = $2 ORDER BY product_id, id`, orderID, source)
+			if err != nil {
+				return err
+			}
+			reservations, err = pgx.CollectRows(rows, pgx.RowToAddrOfStructByPos[ReservationResponse])
+			return err
+		}
+
+		// Lock and verify every line before writing any stock changes. A rejected
+		// order commits just the negative decision and its event.
+		for _, item := range items {
+			var available int
+			err := tx.QueryRow(ctx, `SELECT qty FROM inventory.stocks WHERE product_id = $1 FOR UPDATE`,
+				item.ProductID).Scan(&available)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if available < item.Qty {
+				if _, err := tx.Exec(ctx, `UPDATE inventory.reservation_orders SET outcome = 'insufficient' WHERE order_id = $1 AND source = $2`, orderID, source); err != nil {
+					return err
+				}
+				if source != ordersReservation {
+					return ErrInsufficientStock
+				}
+				if err := enqueue(ctx, tx, orderID, "inventory.insufficient", traceID, map[string]any{
+					"order_id": orderID, "items": items, "reason": "insufficient_stock",
+				}); err != nil {
+					return err
+				}
+				return ErrInsufficientStock
+			}
+		}
+
+		payload := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			if _, err := tx.Exec(ctx, `UPDATE inventory.stocks SET qty = qty - $1, updated_at = NOW() WHERE product_id = $2`,
+				item.Qty, item.ProductID); err != nil {
+				return err
+			}
+			reservation := &ReservationResponse{OrderID: orderID, ProductID: item.ProductID, Qty: item.Qty, Status: string(ReservationStatusReserved)}
+			err := tx.QueryRow(ctx, `
+				INSERT INTO inventory.reservations (order_id, product_id, qty, status, source) VALUES ($1, $2, $3, $4, $5)
+				RETURNING id, created_at, updated_at`, orderID, item.ProductID, item.Qty, reservation.Status, source,
+			).Scan(&reservation.ID, &reservation.CreatedAt, &reservation.UpdatedAt)
+			if err != nil {
+				return err
+			}
+			reservations = append(reservations, reservation)
+			payload = append(payload, map[string]any{
+				"reservation_id": reservation.ID, "product_id": item.ProductID, "qty": item.Qty,
+			})
+		}
+		if source != ordersReservation {
+			return nil
+		}
+		return enqueue(ctx, tx, orderID, "inventory.reserved", traceID, map[string]any{
+			"order_id": orderID, "reservations": payload,
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
 	return reservations, nil
 }
 
-// ReleaseReservationsByOrderID releases all reservations for an order
-func (r *Repository) ReleaseReservationsByOrderID(ctx context.Context, orderID uuid.UUID) error {
-	reservations, err := r.GetReservationsByOrderID(ctx, orderID)
-	if err != nil {
-		return err
-	}
+// Only rows transitioned by this transaction can put units back into stock.
+func release(ctx context.Context, tx pgx.Tx, source reservationSource, orderID uuid.UUID, id *uuid.UUID) error {
+	_, err := tx.Exec(ctx, `
+		WITH released AS (
+			UPDATE inventory.reservations SET status = 'released', updated_at = NOW(), released_at = NOW()
+			WHERE order_id = $1 AND source = $2 AND ($3::uuid IS NULL OR id = $3) AND status = 'reserved'
+			RETURNING product_id, qty
+		), totals AS (
+			SELECT product_id, SUM(qty) AS qty FROM released GROUP BY product_id
+		), locked AS (
+			SELECT s.product_id, t.qty FROM inventory.stocks s JOIN totals t USING (product_id)
+			ORDER BY s.product_id FOR UPDATE OF s
+		)
+		UPDATE inventory.stocks s SET qty = s.qty + locked.qty, updated_at = NOW()
+		FROM locked WHERE s.product_id = locked.product_id`, orderID, source, id)
+	return err
+}
 
-	for _, reservation := range reservations {
-		if reservation.Status == ReservationStatusReserved {
-			if err := r.ReleaseReservation(ctx, reservation.ID); err != nil {
-				r.logger.Error("failed to release reservation",
-					zap.String("reservation_id", reservation.ID.String()),
-					zap.Error(err),
-				)
-				// Continue with other reservations
-			}
+func (r *Repository) ReleaseReservation(ctx context.Context, id uuid.UUID, traceID string) error {
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		var reservation Reservation
+		err := tx.QueryRow(ctx, `
+			SELECT order_id, product_id, qty, status FROM inventory.reservations WHERE id = $1 AND source = 'manual' FOR UPDATE`,
+			id).Scan(&reservation.OrderID, &reservation.ProductID, &reservation.Qty, &reservation.Status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrReservationNotFound
 		}
-	}
+		if err != nil || reservation.Status != ReservationStatusReserved {
+			return err
+		}
+		if err := release(ctx, tx, manualReservation, reservation.OrderID, &id); err != nil {
+			return err
+		}
+		return enqueue(ctx, tx, reservation.OrderID, "inventory.reservation_released", traceID, map[string]any{
+			"order_id": reservation.OrderID, "reservation_id": id, "product_id": reservation.ProductID, "qty": reservation.Qty,
+		})
+	})
+}
 
-	return nil
+func (r *Repository) ReleaseReservationsByOrderID(ctx context.Context, orderID uuid.UUID, sourceEvent, traceID string) error {
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		// Record even an early cancellation, so a late order.created cannot reserve it again.
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO inventory.reservation_orders (order_id, source, items, outcome) VALUES ($1, 'orders', '[]', 'released')
+			ON CONFLICT (order_id, source) DO UPDATE SET outcome = 'released' WHERE reservation_orders.outcome <> 'released'`, orderID)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		if err := release(ctx, tx, ordersReservation, orderID, nil); err != nil {
+			return err
+		}
+		return enqueue(ctx, tx, orderID, "inventory.released", traceID, map[string]any{
+			"order_id": orderID, "source_event": sourceEvent, "action": "released_reservations",
+		})
+	})
 }

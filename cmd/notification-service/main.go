@@ -34,7 +34,7 @@ const (
 	defaultKafkaBrokers = "localhost:9092"
 	defaultKafkaGroupID = "notification-service"
 	defaultLogLevel     = "info"
-	retryInterval       = 30 * time.Second
+	retryInterval       = time.Second
 )
 
 func main() {
@@ -111,8 +111,9 @@ func main() {
 
 	// Оборачиваем функцию-обработчик в ConsumerGroupHandler
 	eventHandler := func(ctx context.Context, event *kafka.Event) error {
-		// Интересуют только order.confirmed / order.failed
-		if event.EventType != "order.confirmed" && event.EventType != "order.failed" {
+		switch event.EventType {
+		case "order.confirmed", "order.failed", "order.cancelled":
+		default:
 			return nil
 		}
 
@@ -146,7 +147,7 @@ func main() {
 		for {
 			select {
 			case <-ticker.C:
-				if err := service.RetryFailedDeliveries(context.Background()); err != nil {
+				if err := service.RetryFailedDeliveries(ctx); err != nil {
 					log.Error("retry failed deliveries error", zap.Error(err))
 				}
 			case <-ctx.Done():

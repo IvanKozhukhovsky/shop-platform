@@ -1,149 +1,114 @@
 # Быстрый старт
 
-Краткое руководство по началу работы с Shop Platform.
+Понадобятся Go 1.24 или новее, Docker с Compose, Task, OpenSSL, `curl` и `jq`. Выполняйте команды из корня проекта. Пример использует эмулятор и валюту USD. Реальных списаний нет.
 
-## 1. Запуск инфраструктуры
+## 1. Подготовьте локальную среду
 
 ```bash
-# Запуск всех сервисов инфраструктуры (PostgreSQL, Kafka, Prometheus, Grafana, Jaeger)
+go mod download
+task secrets:init
 task infra:up
+task infra:ps
 ```
 
-**Важно:** образ Postgres не применяет миграции автоматически. После первого запуска инфраструктуры **обязательно** выполните:
+`task secrets:init` создаёт локальный файл `.env.local` с двумя случайными служебными токенами. Task загружает его автоматически, Git игнорирует. `ORDERS_SERVICE_TOKEN` связывает Gateway с Orders, `PAYMENTS_SERVICE_TOKEN` связывает Orders с Payments. Если запускаете бинарники самостоятельно, передайте им соответствующие переменные окружения.
+
+Дождитесь готовности PostgreSQL и Kafka. Создайте схемы при первом запуске и применяйте миграции перед каждым обновлением сервисов.
 
 ```bash
-# Создание схем БД (один раз)
 task infra:schemas:init
-
-# Применение миграций по всем схемам
 task migrate:up
 ```
 
-Без этих шагов сервисы не смогут подключиться к БД.
+## 2. Запустите сервисы
 
-## 2. Запуск сервисов
+Для воспроизводимого примера выставьте вероятность успеха эмулятора в 100%.
 
 ```bash
-# Запуск всех сервисов в фоне (логи в logs/)
+export PAYMENT_PROVIDER=mock
+export PAYMENT_MOCK_CONFIG='{"authorize_success_rate":1,"capture_success_rate":1,"refund_success_rate":1}'
 task all:run
-
-# Или по одному сервису в текущем терминале:
-task svc:gateway:run   # API Gateway (8080)
-task svc:auth:run      # Auth (8081)
-task svc:catalog:run   # Catalog (8082)
-task svc:inventory:run  # Inventory (8083)
-task svc:orders:run    # Orders (8084)
-task svc:payments:run  # Payments (8085)
-task svc:notify:run    # Notification (8086)
-task svc:reporting:run # Reporting (8087)
 ```
 
-Остановка всех фоновых сервисов: `task all:stop`.
-
-## 3. Проверка работоспособности
+Проверьте готовность. Во время первой сборки сервисам может потребоваться дополнительное время. Журналы находятся в `logs/`.
 
 ```bash
-# Проверка health endpoints
-curl http://localhost:8080/health  # API Gateway
-curl http://localhost:8081/health  # Auth Service
-curl http://localhost:8082/health  # Catalog Service
-# и т.д.
+curl -fsS http://localhost:8080/health
+curl -fsS http://localhost:8084/ready
+curl -fsS http://localhost:8085/ready
 ```
 
-## 4. Первые шаги
+Для запуска по отдельности используйте [команды Task](../README.md#запуск-сервисов). Для тестового Stripe см. [настройки Payments](../cmd/payments-service/README.md#stripe).
 
-### Регистрация и вход
+## 3. Зарегистрируйтесь и войдите
+
+Выполните следующие примеры в одном терминале. Служебные токены остаются на сервере. Для запросов покупателя нужен только JWT.
 
 ```bash
-# Регистрация
-curl -X POST http://localhost:8080/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "user@example.com",
-    "password": "password123"
-  }'
+BASE=http://localhost:8080
+RUN_ID=$(date +%s)
+USER_JSON=$(jq -nc --arg email "buyer-$RUN_ID@example.com" \
+  '{email:$email,password:"local-demo-password"}')
 
-# Вход и получение токена
-TOKEN=$(curl -s -X POST http://localhost:8080/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "user@example.com",
-    "password": "password123"
-  }' | jq -r '.access_token')
-
-echo "Token: $TOKEN"
+curl -fsS "$BASE/auth/register" -H 'Content-Type: application/json' -d "$USER_JSON"
+TOKEN=$(curl -fsS "$BASE/auth/login" -H 'Content-Type: application/json' \
+  -d "$USER_JSON" | jq -er '.access_token')
 ```
 
-### Создание товара
+## 4. Создайте товар и пополните склад
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/products \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "sku": "PROD-001",
-    "name": "Ноутбук",
-    "price_cents": 99900,
-    "enabled": true
-  }'
+PRODUCT_ID=$(curl -fsS "$BASE/api/v1/products" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "$(jq -nc --arg sku "DEMO-$RUN_ID" \
+    '{sku:$sku,name:"Кружка",price_cents:1250,enabled:true}')" | jq -er '.id')
+
+curl -fsS "$BASE/api/v1/stocks/adjust" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: stock-$PRODUCT_ID" \
+  -d "$(jq -nc --arg id "$PRODUCT_ID" '{product_id:$id,delta:10}')"
 ```
 
-### Пополнение склада
+## 5. Создайте заказ и проверьте оплату
+
+`pm_checkout` здесь служит примером для эмулятора. При работе со Stripe передавайте идентификатор PaymentMethod, полученный на клиенте.
 
 ```bash
-# Сохраните PRODUCT_ID из предыдущего шага
-PRODUCT_ID="550e8400-e29b-41d4-a716-446655440000"
-
-curl -X POST http://localhost:8080/api/v1/stocks/adjust \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: stock-$(date +%s)" \
-  -d "{
-    \"product_id\": \"$PRODUCT_ID\",
-    \"delta\": 100
-  }"
+ORDER_ID=$(curl -fsS "$BASE/api/v1/orders" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: checkout-$RUN_ID" \
+  -d "$(jq -nc --arg id "$PRODUCT_ID" \
+    '{items:[{product_id:$id,qty:2}],currency:"USD",payment_method:"pm_checkout"}')" \
+  | jq -er '.id')
 ```
 
-### Создание заказа
+Первый ответ `201` означает создание заказа со статусом `pending`. Склад и платёж обрабатываются асинхронно. Повторяйте только GET, пока статус не изменится.
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/orders \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"items\": [
-      {
-        \"product_id\": \"$PRODUCT_ID\",
-        \"qty\": 1
-      }
-    ]
-  }"
+curl -fsS "$BASE/api/v1/orders/$ORDER_ID" -H "Authorization: Bearer $TOKEN" \
+  | jq '{status,payment_status,total_cents,currency,cancellation_pending}'
 ```
 
-## 5. Автоматическое тестирование
+При успешной оплате ожидаются `confirmed`, `captured` и сумма `2500` в минимальных единицах USD. Для отмены оплаченного заказа запросите полный возврат через Orders.
 
 ```bash
-# Запуск скрипта тестирования
-./scripts/test-api.sh
+curl -i -X POST "$BASE/api/v1/orders/$ORDER_ID/cancel" -H "Authorization: Bearer $TOKEN"
 ```
 
-## 6. Мониторинг
+`204` означает завершение отмены. При `202` дождитесь итогового статуса через GET. При `503` результат ещё неизвестен, проверьте тот же заказ позже. Подробнее см. [статусы и ошибки API](API_USAGE_GUIDE.md#заказы).
 
-- **Grafana**: http://localhost:3000 (admin/admin)
-- **Prometheus**: http://localhost:9090
-- **Jaeger**: http://localhost:16686
-
-## 7. Остановка
+## 6. Проверки и остановка
 
 ```bash
-# Остановка всех сервисов
+task test:unit
+task test:integration
+```
+
+Для интеграционных тестов нужен доступ к Docker. Тесты с Testcontainers запускают отдельную PostgreSQL и применяют миграции. Отсутствие Docker приводит к пропуску таких проверок.
+
+```bash
 task all:stop
-
-# Остановка инфраструктуры
 task infra:down
 ```
 
-## Полная документация
-
-См. [API_USAGE_GUIDE.md](./API_USAGE_GUIDE.md) для полного руководства по API.
-
+Метрики доступны в [Prometheus](http://localhost:9090), панели в [Grafana](http://localhost:3000), трассировки в [Jaeger](http://localhost:16686).

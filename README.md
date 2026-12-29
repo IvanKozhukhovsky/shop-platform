@@ -10,7 +10,7 @@
 - **catalog-service** (8082) - Товары, поиск, CRUD операции
 - **inventory-service** (8083) - Остатки, резервирование
 - **orders-service** (8084) - Заказы, саги
-- **payments-service** (8085) - Платежи (эмулятор)
+- **payments-service** (8085) - Платежи через эмулятор или Stripe, отмены и возвраты
 - **notification-service** (8086) - Уведомления
 - **reporting-service** (8087) - Аналитика, read-model
 - **api-gateway** (8080) - Единая точка входа
@@ -28,6 +28,8 @@
 
 - **[Быстрый старт](docs/QUICK_START.md)** - Начало работы с платформой
 - **[Руководство по API](docs/API_USAGE_GUIDE.md)** - Полное руководство по использованию API
+- **[Payments Service](cmd/payments-service/README.md)** — провайдеры, вебхук Stripe, внутренний API и сверка операций
+- **[Контракты Kafka](docs/EVENT_CONTRACTS.md)** — события заказа, резерва и оплаты, повторы и DLQ
 - **[Kafka Consumer Lag](docs/kafka-consumer-lag-guide.md)** - Работа с Kafka и consumer lag
 - **[Kafka HA / топики](docs/KAFKA_HA.md)** - кластер, репликация, партиции
 - **[PostgreSQL: масштабирование и пулы](docs/DATA_TIER_POSTGRES.md)** - реплики, лимиты `DB_POOL_*`
@@ -43,14 +45,19 @@
 - Go 1.24 (соответствует go.mod)
 - Docker & Docker Compose
 - Task (taskfile.dev) - для управления задачами
-- golang-migrate (для миграций БД)
+- OpenSSL для генерации локальных токенов
+- `curl` и `jq` для примеров API
+- golang-migrate (Task запускает через `go run`)
 - golangci-lint (для линтинга)
 
-### Установка зависимостей
+### Зависимости и служебные токены
 
 ```bash
 go mod download
+task secrets:init
 ```
+
+Task загружает `.env.local` с двумя случайными токенами. Этот файл исключён из Git. Orders требует оба токена, Payments требует `PAYMENTS_SERVICE_TOKEN`. Gateway передаёт в Orders `ORDERS_SERVICE_TOKEN` и идентификатор пользователя из JWT. В production установите секреты через окружение сервисов.
 
 ### Запуск инфраструктуры
 
@@ -74,6 +81,16 @@ task migrate:up:notifications
 task migrate:up:reporting
 ```
 
+При обновлении примените все миграции до запуска новых бинарников. Для обработки заказов нужны схемы Orders до `003`, Payments до `005`, Inventory, Notifications и Reporting до `002` включительно. Старые агрегаты Reporting сохраняются в USD. Для восстановления ранее пропущенных сумм потребуется история заказов.
+
+### Обновление действующего магазина
+
+1. Приостановите оформление новых заказов и дождитесь обработки старых событий в Kafka и outbox. Сверьте оставшиеся заказы `pending` с провайдером. Старые события платежей могут не содержать сумму, валюту и идентификатор попытки, которые теперь проверяет Orders. Повторное списание для таких заказов вручную запускать нельзя без проверки результата предыдущей попытки.
+2. Проверьте уникальность непустых `transaction_id` внутри каждого `provider_name` в Payments. Сохраните резервную копию баз. Все существующие резервы Inventory миграция относит к Orders. Если использовались ручные резервы, сверьте их до обновления.
+3. Остановите старые процессы, примените миграции и запустите согласованные версии сервисов с настроенными токенами. Проверьте [тестовый заказ](docs/QUICK_START.md#5-создайте-заказ-и-проверьте-оплату) и [очереди ошибок](docs/EVENT_CONTRACTS.md#повторная-доставка-и-dlq) до возобновления приёма заказов.
+
+Один экземпляр платформы обслуживает один магазин с одной валютой каталога. Для независимых магазинов разделяйте базы, топики Kafka, учётные данные провайдера и служебные токены. Маршрутизация платежей по магазину в общем развёртывании пока отсутствует.
+
 ### Запуск сервисов
 
 ```bash
@@ -91,19 +108,26 @@ task svc:gateway:run
 task all:run
 ```
 
+### Оплата заказа
+
+Покупатель передаёт `items` и при работе со Stripe токен `payment_method` вида `pm_…` в `POST /api/v1/orders`. Orders рассчитывает сумму по каталогу. `ORDERS_CURRENCY` задаёт единственную валюту цен, по умолчанию USD. Текущий результат виден в `GET /api/v1/orders/{id}`. Для отмены используйте `POST /api/v1/orders/{id}/cancel`.
+
+Gateway принимает от Stripe только `POST /api/v1/payments/webhooks/stripe`. Платёжные команды доступны по внутренней сети с отдельным служебным токеном. Локально по умолчанию работает `mock`. Для Stripe потребуются `PAYMENT_STRIPE_SECRET_KEY` и `PAYMENT_STRIPE_WEBHOOK_SECRET`. [Пример полного заказа](docs/QUICK_START.md) использует эмулятор.
+
 ### Тестирование API
 
 ```bash
-# Автоматический тест создания товара и заказа
+# Проверка создания товара и заказа в режиме mock
 ./scripts/test-api.sh
 
 # Создание тестовых событий в Kafka
 ./scripts/create-kafka-events.sh
 ```
 
-### Остановка инфраструктуры
+### Остановка сервисов и инфраструктуры
 
 ```bash
+task all:stop
 task infra:down
 ```
 
@@ -112,14 +136,17 @@ task infra:down
 ### Тестирование
 
 ```bash
-# Все тесты
+# Тесты без тега integration с проверкой гонок и покрытием
 task test
 
 # Только unit-тесты
 task test:unit
 
-# Интеграционные тесты (требует запущенной инфраструктуры)
+# Интеграционные тесты с Docker и временной PostgreSQL
 task test:integration
+
+# Проверка заказа с mock и локальной имитацией Stripe
+go test -count=1 -tags=integration ./internal/checkout
 ```
 
 ### Линтинг
@@ -202,7 +229,7 @@ task load  # Использует hey для нагрузки на /orders
 
 ### Идемпотентность
 
-Используйте `internal/common/idempotency` для обеспечения идемпотентности операций:
+В Payments за повторяемость команды отвечает журнал операций. Для обычных задач есть отдельный обработчик `internal/common/idempotency`.
 
 ```go
 handler := idempotency.NewHandler(store, logger, 24*time.Hour)
@@ -244,6 +271,8 @@ err := cb.Execute(ctx, func() error {
 
 ### Развертывание
 
+Подготовьте [секреты и миграции](deploy/k8s/README.md). В `orders-secrets` и `payments-secrets` укажите разные значения `service-token`. В production выберите `mock` или `stripe` через `payments-secrets/provider`. Для Stripe также задайте `stripe-secret-key` и `stripe-webhook-secret`. Выберите одну среду для развёртывания.
+
 ```bash
 # Development
 kubectl apply -k deploy/k8s/overlays/development
@@ -256,13 +285,7 @@ kubectl apply -k deploy/k8s/overlays/production
 
 ## CI/CD
 
-GitHub Actions автоматически:
-1. Линтинг кода
-2. Запуск тестов
-3. Сборка Docker-образов
-4. Публикация в Container Registry
-
-См. `.github/workflows/ci.yml`
+[GitHub Actions](.github/workflows/ci.yml) проверяет код линтером, собирает бинарники сервисов, запускает тесты с детектором гонок, проверяет нагрузку на `/health` шлюза и выполняет интеграционные тесты с Testcontainers.
 
 ## Порты сервисов
 
@@ -287,14 +310,14 @@ GitHub Actions автоматически:
 
 ## События Kafka
 
-Топики:
+Топики сервисов
+
 - `orders.events`
 - `inventory.events`
 - `payments.events`
 - `catalog.events`
-- `notifications.events`
 
-Формат событий описан в архитектурной документации проекта.
+Формат сообщений и порядок обработки описаны в [контрактах событий](docs/EVENT_CONTRACTS.md). Для необработанных сообщений используется `<topic>.<consumer-group>.dlq`.
 
 ## Лицензия
 

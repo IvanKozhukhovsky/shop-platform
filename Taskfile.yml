@@ -1,15 +1,23 @@
 version: '3'
 
+dotenv: ['.env.local']
+
 vars:
   DOCKER_COMPOSE: docker compose -f deploy/compose/docker-compose.infra.yml
   GO_VERSION: "1.24"
-  MIGRATE_CMD: go run -tags "postgres,file" github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+  MIGRATE_CMD: go run -tags "postgres,file" github.com/golang-migrate/migrate/v4/cmd/migrate@v4.19.1
 
 tasks:
   default:
     desc: Показать доступные задачи
     cmds:
       - task --list
+
+  secrets:init:
+    desc: Создать локальные токены сервисов в .env.local
+    silent: true
+    cmds:
+      - sh scripts/init-service-tokens.sh
 
   # ========== Инфраструктура ==========
   infra:schemas:init:
@@ -90,7 +98,7 @@ tasks:
       KAFKA_BROKERS: "localhost:9092"
       CATALOG_SERVICE_URL: "http://localhost:8082"
       INVENTORY_SERVICE_URL: "http://localhost:8083"
-      PAYMENTS_SERVICE_URL: "http://localhost:8085"
+      PAYMENT_SERVICE_URL: "http://localhost:8085"
 
   svc:payments:run:
     desc: Запустить payments-service на порту 8085
@@ -160,7 +168,7 @@ tasks:
         KAFKA_BROKERS="localhost:9092" \
         CATALOG_SERVICE_URL="http://localhost:8082" \
         INVENTORY_SERVICE_URL="http://localhost:8083" \
-        PAYMENTS_SERVICE_URL="http://localhost:8085" \
+        PAYMENT_SERVICE_URL="http://localhost:8085" \
         go run ./cmd/orders-service > logs/orders-service.log 2>&1 &
       - |
         PORT=8085 \

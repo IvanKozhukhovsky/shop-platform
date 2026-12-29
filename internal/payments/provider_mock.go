@@ -26,30 +26,30 @@ func NewMockProvider() *MockProvider {
 
 func (m *MockProvider) Name() ProviderName { return ProviderMock }
 
-func (m *MockProvider) Authorize(_ context.Context, in *ProviderAuthorizeInput) (*ProviderAuthorizeResult, error) {
+func (m *MockProvider) Authorize(_ context.Context, in *ProviderAuthorizeInput) (*ProviderResult, error) {
 	if !shouldSucceed(m.AuthorizeSuccessRate) {
 		return nil, ErrPaymentAuthorizationFailed
 	}
 	ref := "mock:" + in.InternalPaymentID.String()
-	return &ProviderAuthorizeResult{ProviderPaymentID: ref}, nil
+	return &ProviderResult{ProviderPaymentID: ref, Status: PaymentStatusAuthorized}, nil
 }
 
-func (m *MockProvider) Capture(_ context.Context, _ *ProviderCaptureInput) error {
+func (m *MockProvider) Capture(_ context.Context, _ *ProviderCaptureInput) (*ProviderResult, error) {
 	if !shouldSucceed(m.CaptureSuccessRate) {
-		return ErrPaymentCaptureFailed
+		return nil, ErrPaymentCaptureFailed
 	}
-	return nil
+	return &ProviderResult{Status: PaymentStatusCaptured}, nil
 }
 
-func (m *MockProvider) Refund(_ context.Context, _ *ProviderRefundInput) error {
+func (m *MockProvider) Refund(_ context.Context, _ *ProviderRefundInput) (*ProviderResult, error) {
 	if !shouldSucceed(m.RefundSuccessRate) {
-		return ErrPaymentRefundFailed
+		return nil, ErrPaymentRefundFailed
 	}
-	return nil
+	return &ProviderResult{Status: PaymentStatusRefunded}, nil
 }
 
-func (m *MockProvider) Void(_ context.Context, _ *ProviderVoidInput) error {
-	return nil
+func (m *MockProvider) Void(_ context.Context, _ *ProviderVoidInput) (*ProviderResult, error) {
+	return &ProviderResult{Status: PaymentStatusVoided}, nil
 }
 
 func shouldSucceed(probability float64) bool {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -35,96 +36,13 @@ func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, webhookU
 	}
 }
 
-// ProcessOrderEvent обрабатывает событие заказа и создает уведомления
+// ProcessOrderEvent acknowledges Kafka only after every recipient is durably queued.
 func (s *Service) ProcessOrderEvent(ctx context.Context, eventType, eventID string, aggregateID uuid.UUID, payload map[string]interface{}) error {
+	if eventID == "" || aggregateID == uuid.Nil {
+		return errors.New("notification requires event_id and aggregate_id")
+	}
 	s.metrics.RecordNotification(eventType)
-	start := time.Now()
-
-	deliveryID := uuid.New()
-	delivery := &Delivery{
-		ID:          deliveryID,
-		Type:        DeliveryTypeEmail, // По умолчанию email
-		EventType:   eventType,
-		EventID:     eventID,
-		AggregateID: aggregateID,
-		Payload:     payload,
-		Status:      DeliveryStatusPending,
-		RetryCount:  0,
-		CreatedAt:   time.Now(),
-		UpdatedAt:   time.Now(),
-	}
-
-	// Сохраняем в БД
-	if err := s.repo.CreateDelivery(ctx, delivery); err != nil {
-		s.logger.Error("failed to create delivery", zap.Error(err))
-		return err
-	}
-
-	// Обрабатываем уведомление
-	err := s.sendNotification(ctx, delivery)
-	s.metrics.RecordDuration(time.Since(start))
-
-	if err != nil {
-		s.logger.Error("failed to send notification",
-			zap.String("event_type", eventType),
-			zap.String("event_id", eventID),
-			zap.Error(err),
-		)
-		s.metrics.RecordFailed()
-		return err
-	}
-
-	s.metrics.RecordSent()
-	return nil
-}
-
-// sendNotification отправляет уведомление (логирование + webhook)
-func (s *Service) sendNotification(ctx context.Context, delivery *Delivery) error {
-	// 1. Логирование (всегда успешно)
-	s.logNotification(delivery)
-
-	// 2. Отправка webhook (если указаны URL)
-	if len(s.webhookURLs) > 0 {
-		for _, url := range s.webhookURLs {
-			webhookDelivery := *delivery
-			webhookDelivery.Type = DeliveryTypeWebhook
-			webhookDelivery.ID = uuid.New() // Новый ID для каждого webhook
-			webhookURL := url
-			webhookDelivery.WebhookURL = &webhookURL
-
-			if err := s.repo.CreateDelivery(ctx, &webhookDelivery); err != nil {
-				s.logger.Warn("failed to create webhook delivery record", zap.Error(err))
-				continue
-			}
-
-			if err := s.sendWebhook(ctx, &webhookDelivery); err != nil {
-				s.logger.Warn("failed to send webhook",
-					zap.String("url", url),
-					zap.Error(err),
-				)
-				// Обновляем статус в БД
-				errorMsg := err.Error()
-				if updErr := s.repo.UpdateDeliveryStatus(ctx, webhookDelivery.ID, DeliveryStatusFailed, &errorMsg); updErr != nil {
-					s.logger.Error("failed to update webhook delivery status to failed",
-						zap.String("delivery_id", webhookDelivery.ID.String()),
-						zap.Error(updErr),
-					)
-				}
-				continue
-			}
-
-			// Успешная отправка
-			if updErr := s.repo.UpdateDeliveryStatus(ctx, webhookDelivery.ID, DeliveryStatusSent, nil); updErr != nil {
-				s.logger.Error("failed to update webhook delivery status to sent",
-					zap.String("delivery_id", webhookDelivery.ID.String()),
-					zap.Error(updErr),
-				)
-			}
-		}
-	}
-
-	// Обновляем статус основного уведомления
-	return s.repo.UpdateDeliveryStatus(ctx, delivery.ID, DeliveryStatusSent, nil)
+	return s.repo.enqueue(ctx, eventType, eventID, aggregateID, payload, s.webhookURLs)
 }
 
 // logNotification логирует уведомление
@@ -149,7 +67,7 @@ func (s *Service) logNotification(delivery *Delivery) {
 			zap.Int("total_cents", orderData.TotalCents),
 			zap.String("aggregate_id", delivery.AggregateID.String()),
 		)
-	case "order.failed":
+	case "order.failed", "order.cancelled":
 		orderIDStr := ""
 		if orderData.OrderID != (uuid.UUID{}) {
 			orderIDStr = orderData.OrderID.String()
@@ -158,7 +76,8 @@ func (s *Service) logNotification(delivery *Delivery) {
 		if orderData.Reason != nil {
 			reason = *orderData.Reason
 		}
-		s.logger.Info("Order failed notification",
+		s.logger.Info("Order failure or cancellation notification",
+			zap.String("event_type", delivery.EventType),
 			zap.String("event_id", delivery.EventID),
 			zap.String("order_id", orderIDStr),
 			zap.String("reason", reason),
@@ -196,6 +115,7 @@ func (s *Service) sendWebhook(ctx context.Context, delivery *Delivery) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Event-Type", delivery.EventType)
 	req.Header.Set("X-Event-ID", delivery.EventID)
+	req.Header.Set("Idempotency-Key", delivery.ID.String())
 	req.Header.Set("X-Aggregate-ID", delivery.AggregateID.String())
 
 	resp, err := s.httpClient.Do(req)
@@ -211,75 +131,93 @@ func (s *Service) sendWebhook(ctx context.Context, delivery *Delivery) error {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		s.metrics.RecordWebhookError()
-		return fmt.Errorf("webhook returned non-2xx status: %d", resp.StatusCode)
+		err := fmt.Errorf("webhook returned non-2xx status: %d", resp.StatusCode)
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests &&
+			resp.StatusCode != http.StatusTooEarly {
+			return errors.Join(errPermanentWebhook, err)
+		}
+		return err
 	}
 
 	return nil
 }
 
-// RetryFailedDeliveries повторяет попытки отправки для failed доставок
+var errPermanentWebhook = errors.New("webhook rejected request")
+
+// RetryFailedDeliveries also processes newly queued and interrupted attempts.
+// Never recreate the other deliveries when retrying a single recipient.
 func (s *Service) RetryFailedDeliveries(ctx context.Context) error {
-	deliveries, err := s.repo.GetPendingDeliveries(ctx, 100)
-	if err != nil {
+	for range 100 {
+		delivery, err := s.repo.claim(ctx)
+		if err != nil || delivery == nil {
+			return err
+		}
+		start := time.Now()
+		if err := s.deliver(ctx, delivery); err != nil {
+			return err
+		}
+		s.metrics.RecordDuration(time.Since(start))
+	}
+	return nil
+}
+
+func (s *Service) deliver(ctx context.Context, d *Delivery) error {
+	var sendErr error
+	if d.RetryCount >= maxRetries {
+		// Also drain rows left at the limit by the previous retry worker.
+		sendErr = errors.New("max retries exceeded")
+		if d.LastError != nil {
+			sendErr = errors.New(*d.LastError)
+		}
+	} else {
+		if d.Status == DeliveryStatusFailed {
+			d.RetryCount++
+			s.metrics.RecordRetry()
+		}
+		switch d.Type {
+		case DeliveryTypeEmail:
+			s.logNotification(d)
+		case DeliveryTypeWebhook:
+			sendErr = s.sendWebhook(ctx, d)
+		default:
+			return fmt.Errorf("unsupported delivery type %q", d.Type)
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	status, delay := nextAttempt(d.RetryCount, sendErr)
+	var message *string
+	if sendErr != nil {
+		msg := sendErr.Error()
+		message = &msg
+	}
+	if err := s.repo.complete(ctx, d, status, message, delay); err != nil {
 		return err
 	}
-
-	for _, delivery := range deliveries {
-		if delivery.RetryCount >= maxRetries {
-			// Перемещаем в dead-letter queue
-			errorMsg := "max retries exceeded"
-			if delivery.LastError != nil {
-				errorMsg = *delivery.LastError
-			}
-
-			if err := s.repo.AddToDeadLetterQueue(ctx, delivery.ID, delivery.Payload, errorMsg, delivery.RetryCount); err != nil {
-				s.logger.Error("failed to add to dead letter queue", zap.Error(err))
-				continue
-			}
-
-			if updErr := s.repo.UpdateDeliveryStatus(ctx, delivery.ID, DeliveryStatusDeadLetter, &errorMsg); updErr != nil {
-				s.logger.Error("failed to update delivery status to dead_letter",
-					zap.String("delivery_id", delivery.ID.String()),
-					zap.Error(updErr),
-				)
-			}
+	if status == DeliveryStatusSent {
+		s.metrics.RecordSent()
+	} else {
+		s.metrics.RecordFailed()
+		s.logger.Warn("notification delivery failed", zap.String("delivery_id", d.ID.String()),
+			zap.Int("retry_count", d.RetryCount), zap.Error(sendErr))
+		if status == DeliveryStatusDeadLetter {
 			s.metrics.RecordDeadLetter()
-			continue
-		}
-
-		// Экспоненциальная задержка без потенциального переполнения при сдвиге.
-		backoff := retryBackoffBase
-		for i := 0; i < delivery.RetryCount && i < 10; i++ {
-			backoff *= 2
-		}
-		time.Sleep(backoff)
-
-		s.metrics.RecordRetry()
-		if incErr := s.repo.IncrementRetryCount(ctx, delivery.ID, "retrying"); incErr != nil {
-			s.logger.Error("failed to increment retry count",
-				zap.String("delivery_id", delivery.ID.String()),
-				zap.Error(incErr),
-			)
-		}
-
-		err := s.sendNotification(ctx, delivery)
-		if err != nil {
-			errorMsg := err.Error()
-			if updErr := s.repo.UpdateDeliveryStatus(ctx, delivery.ID, DeliveryStatusFailed, &errorMsg); updErr != nil {
-				s.logger.Error("failed to update delivery status to failed",
-					zap.String("delivery_id", delivery.ID.String()),
-					zap.Error(updErr),
-				)
-			}
-			s.logger.Warn("retry failed",
-				zap.String("delivery_id", delivery.ID.String()),
-				zap.Int("retry_count", delivery.RetryCount+1),
-				zap.Error(err),
-			)
 		}
 	}
-
 	return nil
+}
+
+func nextAttempt(retries int, err error) (DeliveryStatus, time.Duration) {
+	if err == nil {
+		return DeliveryStatusSent, 0
+	}
+	if retries >= maxRetries || errors.Is(err, errPermanentWebhook) {
+		return DeliveryStatusDeadLetter, 0
+	}
+	return DeliveryStatusFailed, retryBackoffBase << max(0, retries)
 }
 
 // SendTestWebhook отправляет тестовый webhook (для REST API)
