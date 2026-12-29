@@ -111,6 +111,14 @@ jobs:
       - name: Run tests
         run: go test -v -race -coverprofile=coverage.out ./...
 
+      - name: Check independent merchant dependencies
+        run: |
+          deps=$(go list -deps -test ./examples/independent-client)
+          if grep -E '^shop-platform/internal/|^github.com/jackc/pgx/' <<< "$deps"; then
+            echo "The merchant example must use only public contracts and its own journal."
+            exit 1
+          fi
+
       - name: Test browser checkout flow
         run: node --test examples/store-checkout/*.test.mjs
 
@@ -144,7 +152,10 @@ jobs:
         run: go mod download
 
       - name: Run integration tests
-        run: go test -tags=integration -timeout 15m -v ./internal/...
+        run: |
+          set -o pipefail
+          go test -tags=integration -count=1 -timeout 15m -v ./internal/... | tee "$RUNNER_TEMP/shop-integration.log"
+          grep -q '^--- PASS: TestIndependentMerchants ' "$RUNNER_TEMP/shop-integration.log"
 
       - name: Verify checkout on an isolated stack with a local Stripe double
         timeout-minutes: 8
