@@ -115,7 +115,7 @@ func supportQuery(raw string) (supportFilter, bool) {
 		switch name {
 		case "provider":
 			filter.provider = list[0]
-			ok = filter.provider == "stripe" || filter.provider == "mock"
+			ok = filter.provider == "stripe" || filter.provider == "mock" || filter.provider == string(ProviderQRSimulator)
 		case "payment_id":
 			filter.paymentID, ok = supportID(list[0])
 		case "after":

@@ -1,3 +1,5 @@
+import { renderQR } from './qr.mjs'
+
 // null выбирает локальный стенд demo.mjs. Для Gateway укажите origin без пути.
 export const store = {
   gateway: null,
@@ -17,7 +19,5 @@ export const adapter = {
   async handleSDK(clientSecret) {
     throw new Error('Подключите SDK для подтверждения')
   },
-  renderQR(payload, container) {
-    throw new Error('Подключите локальное отображение QR')
-  },
+  renderQR,
 }

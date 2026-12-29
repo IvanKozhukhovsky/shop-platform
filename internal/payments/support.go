@@ -136,7 +136,7 @@ func (s *Service) inspect(ctx context.Context, x *observation) {
 	}
 }
 
-// An unresolved authorization with no recorded Stripe ID must be escalated.
+// An unresolved authorization with no recorded provider ID must be escalated.
 // Never infer success from matching amounts or use a caller-supplied reference.
 func (s *Service) compareProvider(ctx context.Context, x *observation) string {
 	if x.Compensation != "" {
@@ -153,7 +153,13 @@ func (s *Service) compareProvider(ctx context.Context, x *observation) string {
 	if x.busy {
 		return "busy"
 	}
-	if x.Provider != ProviderStripe || x.intent == "" {
+	if x.intent == "" {
+		return "unknown"
+	}
+	if x.Provider == ProviderQRSimulator {
+		return s.compareQR(ctx, x)
+	}
+	if x.Provider != ProviderStripe {
 		return "unknown"
 	}
 	isRefund := x.kind == refund || x.LocalStatus == PaymentStatusRefunded || x.LocalStatus == PaymentStatusRefundPending
@@ -195,6 +201,42 @@ func (s *Service) compareProvider(ctx context.Context, x *observation) string {
 		return "unknown"
 	}
 	x.ObservedStatus = obj.Status
+	return x.compareStatus(result)
+}
+
+func (s *Service) compareQR(ctx context.Context, x *observation) string {
+	x.ProviderReference = x.intent
+	provider, ok := s.registry.resolve(x.pair, x.connectionID, x.accountID, x.Provider)
+	q, isQR := provider.(*qrProvider)
+	if !ok || !isQR || s.registry.checkRevision(ctx, s.repo.db) != nil {
+		return "unavailable"
+	}
+	remote, err := q.read(ctx, x.intent)
+	if errors.Is(err, errQRMismatch) {
+		return "mismatch"
+	}
+	if err != nil {
+		return "unavailable"
+	}
+	x.ObservedAmount, x.ObservedCurrency = remote.AmountMinor, remote.Currency
+	result, err := qrResult(remote)
+	if err != nil || remote.PaymentID != x.PaymentID || remote.AmountMinor != x.AmountMinor || remote.Currency != x.Currency {
+		return "mismatch"
+	}
+	if x.kind == refund && x.code == 0 {
+		return "unknown"
+	}
+	if result.RefundID != x.refundID {
+		return "mismatch"
+	}
+	x.ObservedStatus = remote.Status
+	if result.Status == PaymentStatusFailed && x.kind == void {
+		result.Status = PaymentStatusVoided
+	}
+	return x.compareStatus(result)
+}
+
+func (x *observation) compareStatus(result *ProviderResult) string {
 	if result.Status == x.LocalStatus {
 		if x.code == 0 {
 			return "unknown"

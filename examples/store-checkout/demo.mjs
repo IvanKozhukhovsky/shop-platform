@@ -2,6 +2,7 @@
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { store } from './config.mjs'
 
 const { application_id, shop_id } = store
@@ -14,14 +15,19 @@ const quote = {
   ],
 }
 const files = new Map([['/', 'text/html'], ['/style.css', 'text/css'],
-  ...['app', 'checkout', 'config'].map(name => ['/' + name + '.mjs', 'text/javascript'])])
+  ...['app', 'checkout', 'config', 'qr', 'vendor/qrcode'].map(name => ['/' + name + '.mjs', 'text/javascript'])])
 const orders = new Map()
 const keys = new Map()
 
 function current(id) {
   const order = orders.get(id)
-  if (order?.status === 'pending' && Date.parse(order.reservation_expires_at) <= Date.now()) {
+  if (order?.status !== 'pending') return order
+  if (Date.parse(order.reservation_expires_at) <= Date.now()) {
     Object.assign(order, { status: 'cancelled', can_retry: false })
+    delete order.next_action
+  } else if (order.next_action && Date.parse(order.next_action.expires_at) <= Date.now()) {
+    Object.assign(order, { payment_status: 'voided', can_retry: true })
+    delete order.next_action
   }
   return order
 }
@@ -31,17 +37,39 @@ function pay(order, method, initial) {
     method_id: method.method_id, capture_mode: method.capture_mode, latest_payment_id: randomUUID(),
     payment_status: 'processing', can_retry: false,
   })
-  const complete = () => Object.assign(order, { status: 'confirmed', payment_status: 'captured' })
-  if (method.method_id === 'qr') return complete()
+  if (method.method_id === 'qr') {
+    order.payment_status = 'requires_action'
+    order.next_action = {
+      type: 'qr',
+      payload: ['SIMQR', 1, order.latest_payment_id, order.currency, order.total_cents].join(':'),
+      expires_at: new Date(Math.min(Date.now() + 60000, Date.parse(order.reservation_expires_at))).toISOString(),
+    }
+    return
+  }
   if (initial && process.env.DEMO_DECLINE_CARD === '1') {
     return Object.assign(order, { payment_status: 'failed', can_retry: true })
   }
-  setTimeout(complete, 1800)
+  setTimeout(() => {
+    if (current(order.id).status === 'pending') Object.assign(order, { status: 'confirmed', payment_status: 'captured' })
+  }, 1800)
 }
 
-createServer(async (req, res) => {
+// Only the local stand-in accepts a simulated scan. Never forward it to a PSP.
+function scan({ order_id, payment_id, result }) {
+  const order = current(order_id)
+  if (!order) return 404
+  if (order.latest_payment_id !== payment_id || order.next_action?.type !== 'qr') return 409
+  if (result === 'pay') Object.assign(order, { status: 'confirmed', payment_status: 'captured' })
+  else if (result === 'decline') Object.assign(order, { payment_status: 'failed', can_retry: true })
+  else return 400
+  delete order.next_action
+  return 204
+}
+
+export const demo = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://127.0.0.1').pathname
   res.setHeader('Cache-Control', 'no-store')
+  if (store.gateway === null) res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
   function send(status, data) {
     res.writeHead(status, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify(data))
@@ -65,6 +93,7 @@ createServer(async (req, res) => {
       if (raw.length > 8192) return send(413)
     }
     const input = JSON.parse(raw)
+    if (path === '/demo/scan') return send(scan(input))
     if (path === prefix + '/payment-methods') {
       if (input.order_id && !current(input.order_id)?.can_retry) return send(409)
       return send(200, quote)
@@ -94,4 +123,8 @@ createServer(async (req, res) => {
   } catch {
     send(400)
   }
-}).listen(4173, '127.0.0.1', () => console.log('Откройте http://127.0.0.1:4173/'))
+})
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  demo.listen(4173, '127.0.0.1', () => console.log('Откройте http://127.0.0.1:4173/'))
+}

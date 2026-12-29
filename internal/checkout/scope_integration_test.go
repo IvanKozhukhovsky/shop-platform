@@ -28,6 +28,7 @@ import (
 	"shop-platform/internal/inventory"
 	"shop-platform/internal/orders"
 	"shop-platform/internal/payments"
+	"shop-platform/internal/qrsim"
 	"shop-platform/internal/reporting"
 	"shop-platform/internal/testutil"
 )
@@ -85,14 +86,46 @@ func TestScopedCheckout(t *testing.T) {
 	paymentAccess := policy("service", "payments.methods", "payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund")
 
 	repo := payments.NewRepository(pool, log)
+	paymentRoutes := chi.NewRouter()
+	var paymentCalls, lookups atomic.Int32
+	paymentServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/payments/methods") {
+			lookups.Add(1)
+		} else if r.Method == "POST" && !strings.Contains(r.URL.Path, "/webhooks/") {
+			paymentCalls.Add(1)
+		}
+		paymentRoutes.ServeHTTP(w, r)
+	}))
+	connection := uuid.New()
+	qrKey, hook := "qrs_test_"+uuid.NewString(), "qrwhsec_"+uuid.NewString()
+	sim, err := qrsim.New(qrsim.Config{AccountID: "sim_b", ConnectionID: connection, APIKey: qrKey, WebhookSecret: hook,
+		WebhookURL: "http://" + paymentServer.Listener.Addr().String() + "/api/v2/payments/webhooks/qr_simulator/" + connection.String(),
+		StateFile:  filepath.Join(t.TempDir(), "sim.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qr := httptest.NewServer(sim)
+	defer qr.Close()
+	secret := func(s string) string {
+		t.Helper()
+		name := filepath.Join(t.TempDir(), "credential")
+		if err := os.WriteFile(name, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
 	manifest := map[string]any{"revision": 1, "actor_id": uuid.New(), "connections": []any{
 		map[string]any{"application_id": a.ApplicationID, "shop_id": a.ShopID, "connection_id": uuid.New(), "account_id": "store_a", "mode": "test", "provider": "mock", "enabled": true, "capabilities": []any{
 			map[string]any{"method_id": "card", "capture_mode": "manual", "currencies": []string{"EUR"}, "minimum_minor": 1, "maximum_minor": 10000},
 		}},
 		map[string]any{"application_id": b.ApplicationID, "shop_id": b.ShopID, "connection_id": uuid.New(), "account_id": "store_b", "mode": "test", "provider": "mock", "enabled": true, "capabilities": []any{
 			map[string]any{"method_id": "card", "capture_mode": "manual", "currencies": []string{"SGD"}, "minimum_minor": 1, "maximum_minor": 10000},
-			map[string]any{"method_id": "qr", "capture_mode": "automatic", "currencies": []string{"SGD"}, "minimum_minor": 2500, "maximum_minor": 10000},
 		}},
+		map[string]any{"application_id": b.ApplicationID, "shop_id": b.ShopID, "connection_id": connection, "account_id": "sim_b",
+			"mode": "test", "provider": "qr_simulator", "enabled": true, "key_file": secret(qrKey), "webhook_files": []string{secret(hook)},
+			"simulator_url": qr.URL, "capabilities": []any{
+				map[string]any{"method_id": "qr", "capture_mode": "automatic", "currencies": []string{"SGD"}, "minimum_minor": 2500, "maximum_minor": 10000},
+			}},
 	}}
 	raw, err := json.Marshal(manifest)
 	if err != nil {
@@ -107,17 +140,8 @@ func TestScopedCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	paymentSvc := payments.NewService(repo, log, paymentMetrics(), 24*time.Hour, registry)
-	paymentRoutes := chi.NewRouter()
 	payments.NewHandler(paymentSvc, log, "", "").RegisterScopedRoutes(paymentRoutes, paymentAccess)
-	var paymentCalls, lookups atomic.Int32
-	paymentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/payments/methods") {
-			lookups.Add(1)
-		} else {
-			paymentCalls.Add(1)
-		}
-		paymentRoutes.ServeHTTP(w, r)
-	}))
+	paymentServer.Start()
 	defer paymentServer.Close()
 
 	catalogAccess := policy("staff", "catalog.write", "catalog.read")
@@ -320,6 +344,48 @@ func TestScopedCheckout(t *testing.T) {
 			}
 		}
 		paid := request(buyer, pair, "GET", "/"+o.ID.String(), 200)
+		if pair == b {
+			if paid.Status != "pending" || paid.PaymentStatus != "requires_action" || paid.NextAction == nil || paid.NextAction.Type != "qr" || paid.CanRetry {
+				t.Fatal("expected a pending QR order")
+			}
+			parts := strings.Split(paid.NextAction.Payload, ":")
+			if len(parts) != 5 || parts[0] != "SIMQR" || parts[3] != "SGD" || parts[4] != "6600" {
+				t.Fatal("incorrect simulator invoice")
+			}
+			checkReservation(paid, "reserved")
+			verifyStore(pair, 0, quantities[pair]-2)
+			storeRequest(buyer, pair, "POST", "/orders/"+o.ID.String()+"/payment-attempts", `{"method_id":"card"}`, 409)
+			for _, op := range []string{"pay", "notify"} {
+				req, err := http.NewRequestWithContext(ctx, "POST", qr.URL+"/v1/payments/"+parts[2]+"/"+op, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+qrKey)
+				res, err := qrsim.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+				if res.StatusCode != 200 {
+					t.Fatalf("QR control %s returned %d", op, res.StatusCode)
+				}
+			}
+			var captured kafka.Event
+			captured.Topic = pair.Topic("payments.events")
+			captured.SchemaVersion = 2
+			err := pool.QueryRow(ctx, `SELECT event_id::text,aggregate_id::text,event_type,payload,created_at FROM payments.outbox
+				WHERE application_id=$1 AND shop_id=$2 AND aggregate_id=$3 AND event_type='payment.captured'`,
+				pair.ApplicationID, pair.ShopID, paid.LatestPaymentID).Scan(&captured.EventID, &captured.AggregateID, &captured.EventType, &captured.Data, &captured.OccurredAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := svc.HandleEvent(ctx, &captured); err != nil {
+					t.Fatal(err)
+				}
+			}
+			paid = request(buyer, pair, "GET", "/"+o.ID.String(), 200)
+		}
 		if paid.Status != "confirmed" || paid.PaymentStatus != "captured" || paid.TotalCents != 2*prices[pair] || paid.Currency != currencies[pair] || paid.LatestPaymentID == uuid.Nil {
 			t.Fatalf("unexpected settlement %s/%s", paid.Status, paid.PaymentStatus)
 		}
