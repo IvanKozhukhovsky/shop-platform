@@ -18,6 +18,27 @@ const files = new Map([['/', 'text/html'], ['/style.css', 'text/css'],
 const orders = new Map()
 const keys = new Map()
 
+function current(id) {
+  const order = orders.get(id)
+  if (order?.status === 'pending' && Date.parse(order.reservation_expires_at) <= Date.now()) {
+    Object.assign(order, { status: 'cancelled', can_retry: false })
+  }
+  return order
+}
+
+function pay(order, method, initial) {
+  Object.assign(order, {
+    method_id: method.method_id, capture_mode: method.capture_mode, latest_payment_id: randomUUID(),
+    payment_status: 'processing', can_retry: false,
+  })
+  const complete = () => Object.assign(order, { status: 'confirmed', payment_status: 'captured' })
+  if (method.method_id === 'qr') return complete()
+  if (initial && process.env.DEMO_DECLINE_CARD === '1') {
+    return Object.assign(order, { payment_status: 'failed', can_retry: true })
+  }
+  setTimeout(complete, 1800)
+}
+
 createServer(async (req, res) => {
   const path = new URL(req.url, 'http://127.0.0.1').pathname
   res.setHeader('Cache-Control', 'no-store')
@@ -34,7 +55,7 @@ createServer(async (req, res) => {
     }
     if (store.gateway !== null || req.headers.authorization !== 'Bearer local-demo') return send(401)
     if (req.method === 'GET' && path.startsWith(prefix + '/')) {
-      const order = orders.get(path.slice(prefix.length + 1))
+      const order = current(path.slice(prefix.length + 1))
       return order ? send(200, order) : send(404)
     }
     if (req.method !== 'POST') return send(404)
@@ -44,23 +65,32 @@ createServer(async (req, res) => {
       if (raw.length > 8192) return send(413)
     }
     const input = JSON.parse(raw)
-    if (path === prefix + '/payment-methods') return send(200, quote)
-    if (path !== prefix) return send(404)
+    if (path === prefix + '/payment-methods') {
+      if (input.order_id && !current(input.order_id)?.can_retry) return send(409)
+      return send(200, quote)
+    }
+    const initial = path === prefix
+    const retry = path.startsWith(prefix + '/') && path.endsWith('/payment-attempts')
+    if (!initial && !retry) return send(404)
     const method = quote.methods.find(m => m.method_id === input.method_id)
     const key = req.headers['idempotency-key']
-    if (!method || !key || input.expected_amount_minor !== quote.amount_minor || input.currency !== quote.currency ||
+    if (!method || !key || (initial && (input.expected_amount_minor !== quote.amount_minor || input.currency !== quote.currency)) ||
         input.instrument_token !== (method.instrument_required ? 'pm_demo' : undefined)) return send(400)
-    if (keys.has(key)) return send(201, orders.get(keys.get(key)))
-    const order = {
-      application_id, shop_id, id: randomUUID(), method_id: method.method_id, capture_mode: method.capture_mode,
-      status: 'pending', payment_status: 'processing', currency: quote.currency, total_cents: quote.amount_minor,
+    const previous = keys.get(key)
+    if (previous) {
+      if (previous.path !== path || previous.method !== method.method_id) return send(409)
+      return send(initial ? 201 : 200, current(previous.id))
     }
+    const order = initial ? {
+      application_id, shop_id, id: randomUUID(), status: 'pending', currency: quote.currency, total_cents: quote.amount_minor,
+      reservation_expires_at: new Date(Date.now() + 300000).toISOString(),
+    } : current(path.slice(prefix.length + 1, -'/payment-attempts'.length))
+    if (!order) return send(404)
+    if (retry && !order.can_retry) return send(409)
     orders.set(order.id, order)
-    keys.set(key, order.id)
-    const complete = () => Object.assign(order, { status: 'confirmed', payment_status: 'captured' })
-    if (method.method_id === 'qr') complete()
-    else setTimeout(complete, 1800)
-    send(201, order)
+    keys.set(key, { id: order.id, method: method.method_id, path })
+    pay(order, method, initial)
+    send(initial ? 201 : 200, order)
   } catch {
     send(400)
   }

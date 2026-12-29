@@ -1,4 +1,4 @@
-import { checkout, CheckoutError, paymentAction } from './checkout.mjs'
+import { checkout, CheckoutError, paymentAction, canRetry } from './checkout.mjs'
 import { store, adapter } from './config.mjs'
 
 const el = id => document.getElementById(id)
@@ -53,7 +53,12 @@ async function display(order) {
   el('number').hidden = false
   el('number').textContent = 'Заказ ' + order.id
   el('choose').hidden = true
+  el('restart').hidden = true
   el('refresh').hidden = false
+  const deadline = Date.parse(order.reservation_expires_at)
+  const active = order.status === 'pending' && deadline > Date.now()
+  el('reservation').hidden = !active
+  if (active) el('reservation').textContent = 'Резерв до ' + new Date(deadline).toLocaleTimeString('ru-RU')
   el('title').textContent = 'Статус заказа'
   const paid = order.status === 'confirmed' && order.payment_status === 'captured'
   if (!order.cancellation_pending && (paid || ['failed', 'cancelled'].includes(order.status))) {
@@ -61,6 +66,19 @@ async function display(order) {
       order.status === 'cancelled' ? 'Заказ отменён.' : 'Оплата не прошла.'
     el('restart').hidden = false
     return
+  }
+  if (canRetry(order)) {
+    const quote = await api.methods(order)
+    if (canRetry(order)) {
+      el('title').textContent = 'Повторная оплата'
+      showMethods(quote, true)
+      expiry = setTimeout(() => {
+        el('choose').hidden = true
+        el('reservation').hidden = true
+        el('message').textContent = 'Время резерва истекло. Обновите статус заказа.'
+      }, Math.min(deadline - Date.now(), 2 ** 31 - 1))
+      return
+    }
   }
   const action = paymentAction(order, adapter)
   if (action) {
@@ -99,8 +117,15 @@ async function start(token) {
   }
   const quote = await api.methods()
   el('access').hidden = true
+  showMethods(quote, false)
+}
+
+function showMethods(quote, retry) {
+  el('methods').replaceChildren()
+  el('pay').textContent = retry ? 'Подтвердить оплату' : 'Подтвердить заказ'
   amount(quote.amount_minor, quote.currency)
-  el('message').textContent = quote.methods.length ? '' : 'Для этой корзины пока нет способов оплаты.'
+  el('message').textContent = !quote.methods.length ? 'Для этой корзины пока нет способов оплаты.' :
+    retry ? 'Оплата не прошла. Выберите способ для того же заказа.' : ''
   el('choose').hidden = quote.methods.length === 0
   if (api.pending() && quote.methods.length) {
     el('message').textContent = 'Предыдущий запрос не подтверждён. Проверьте заказ в магазине. Для повтора выберите тот же способ.'
@@ -122,7 +147,8 @@ el('choose').onsubmit = event => {
   event.preventDefault()
   const method = new FormData(event.currentTarget).get('method')
   el('choose').hidden = true
-  el('message').textContent = 'Оформляем заказ…'
+  attempts = 0
+  el('message').textContent = api.orderID() ? 'Проверяем оплату…' : 'Оформляем заказ…'
   run(async () => display(await api.submit(method, adapter)))
 }
 el('refresh').onclick = () => run(refresh)

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID, webcrypto } from 'node:crypto'
-import { checkout, paymentAction } from './checkout.mjs'
+import { checkout, paymentAction, canRetry } from './checkout.mjs'
 import { store as sample } from './config.mjs'
 
 globalThis.crypto ??= webcrypto
@@ -151,4 +151,73 @@ test('Однозначный отказ 400 при первой попытке �
   await api.methods()
   await assert.rejects(api.submit('qr', {}))
   assert.ok(!api.pending())
+})
+
+function failedOrder() {
+  return {
+    ...pending, payment_status: 'failed', latest_payment_id: randomUUID(), can_retry: true,
+    reservation_expires_at: new Date(Date.now() + 60000).toISOString(),
+    currency: offer.currency, total_cents: offer.amount_minor,
+  }
+}
+
+test('Повтор создаёт новую попытку того же заказа. После потери ответа и перезагрузки ключ сохраняется', async () => {
+  const storage = session()
+  let order = failedOrder()
+  const keys = []
+  const request = async (url, options) => {
+    if (url === prefix + '/' + order.id) return reply(order)
+    if (url === prefix + '/payment-methods') {
+      assert.deepEqual(JSON.parse(options.body), { order_id: order.id })
+      return reply(offer)
+    }
+    assert.equal(url, prefix + '/' + order.id + '/payment-attempts')
+    assert.deepEqual(JSON.parse(options.body), { method_id: 'qr' })
+    keys.push(options.headers['Idempotency-Key'])
+    if (keys.length <= 2) throw new TypeError('lost response')
+    order = { ...order, latest_payment_id: randomUUID(), can_retry: false, payment_status: 'processing' }
+    return reply(order)
+  }
+  storage.setItem('checkout:' + application_id + ':' + shop_id, order.id)
+  const first = checkout(store, 'jwt', storage, request)
+  await first.methods(await first.status())
+  const sending = first.submit('qr', {})
+  await assert.rejects(first.submit('qr', {}), /выполняется/)
+  await assert.rejects(sending)
+  assert.equal(keys.length, 2)
+  const restored = checkout(store, 'jwt', storage, request)
+  await restored.methods(await restored.status())
+  assert.equal(restored.pending(), keys[0])
+  const state = await restored.submit('qr', {})
+  assert.equal(new Set(keys).size, 1)
+  assert.equal(state.id, order.id)
+  assert.equal(state.payment_status, 'processing')
+  assert.deepEqual([...storage.data.values()], [order.id])
+  await assert.rejects(restored.methods(state))
+})
+
+test('Просроченный резерв, активная попытка, отмена и смена попытки во время токенизации блокируют повтор', async () => {
+  const failed = failedOrder()
+  assert.equal(canRetry(failed), true)
+  for (const patch of [
+    { can_retry: false }, { cancellation_pending: true }, { reservation_expires_at: 'invalid' },
+    { reservation_expires_at: new Date(0).toISOString() }, { payment_status: 'processing' }, { status: 'confirmed' },
+  ]) assert.equal(canRetry({ ...failed, ...patch }), false)
+  const storage = session()
+  storage.setItem('checkout:' + application_id + ':' + shop_id, failed.id)
+  const changed = { ...failed, latest_payment_id: randomUUID() }
+  let posts = 0
+  const api = checkout(store, 'jwt', storage, async url => {
+    if (url === prefix + '/payment-methods') return reply(offer)
+    if (url === prefix + '/' + failed.id) return reply(changed)
+    posts++
+    return reply({}, 409)
+  })
+  await api.methods(failed)
+  const result = await api.submit('card', { tokenize: async () => 'opaque_only' })
+  assert.equal(result.latest_payment_id, changed.latest_payment_id)
+  assert.equal(posts, 0)
+  assert.deepEqual([...storage.data.values()], [failed.id])
+  const action = { type: 'sdk', client_secret: 'temporary', expires_at: new Date(Date.now() + 5000).toISOString() }
+  assert.equal(paymentAction({ ...pending, reservation_expires_at: new Date(0).toISOString(), next_action: action }, {}), null)
 })

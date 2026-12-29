@@ -35,18 +35,19 @@ type CatalogClient interface {
 }
 
 type Service struct {
-	repo          *Repository
-	logger        *zap.Logger
-	metrics       *Metrics
-	paymentClient PaymentClient
-	catalogClient CatalogClient
-	currency      string
+	reservationTTL time.Duration
+	repo           *Repository
+	logger         *zap.Logger
+	metrics        *Metrics
+	paymentClient  PaymentClient
+	catalogClient  CatalogClient
+	currency       string
 }
 
 func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, paymentClient PaymentClient, catalogClient CatalogClient, currency string) *Service {
 	return &Service{
 		repo: repo, logger: logger, metrics: metrics, paymentClient: paymentClient,
-		catalogClient: catalogClient, currency: currency,
+		catalogClient: catalogClient, currency: currency, reservationTTL: DefaultReservationTTL,
 	}
 }
 
@@ -345,6 +346,18 @@ func (s *Service) handleInventory(ctx context.Context, event *kafka.Event) error
 		if event.EventType == "inventory.insufficient" {
 			o.finish(OrderStatusFailed, "insufficient_stock")
 			return
+		}
+		if pair.Valid() {
+			start := event.OccurredAt
+			now := time.Now()
+			if start.After(now) {
+				start = now
+			}
+			o.ReservationExpiresAt = start.Add(s.reservationTTL)
+			if o.expired() {
+				o.finish(OrderStatusCancelled, "reservation_expired")
+				return
+			}
 		}
 		// Persist the ID before calling Payments, so even a webhook arriving
 		// before the HTTP reply can be correlated with this exact attempt.

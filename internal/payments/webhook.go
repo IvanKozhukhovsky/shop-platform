@@ -200,6 +200,13 @@ func (s *Service) applyStripeFor(ctx context.Context, c *connection, obj *stripe
 		if err != nil {
 			return err
 		}
+		if c != nil && !isRefund && terminalAttempt(p.Status) && obj.Status == "succeeded" {
+			if !obj.matches(p.TransactionID, p.AmountCents, p.Currency, false) {
+				s.metrics.RecordDiscrepancy("mismatch")
+				return errInvalidRequest
+			}
+			return s.queueCompensation(ctx, tx, p)
+		}
 		if isRefund {
 			if p.Status != PaymentStatusRefundPending || p.RefundID != obj.ID {
 				return nil

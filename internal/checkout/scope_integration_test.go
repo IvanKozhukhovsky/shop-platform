@@ -292,6 +292,16 @@ func TestScopedCheckout(t *testing.T) {
 			t.Fatalf("wrong sales %v err=%v", report, err)
 		}
 	}
+	checkReservation := func(o orders.OrderResponse, want string) {
+		t.Helper()
+		var status string
+		err := pool.QueryRow(ctx, `SELECT status FROM inventory.reservations
+			WHERE application_id=$1 AND shop_id=$2 AND order_id=$3 AND source='orders'`,
+			o.ApplicationID, o.ShopID, o.ID).Scan(&status)
+		if err != nil || status != want {
+			t.Fatalf("reservation %s, want %s, err=%v", status, want, err)
+		}
+	}
 	buy := func(pair scope.Pair) orders.OrderResponse {
 		t.Helper()
 		o := request(buyer, pair, "POST", "", 201)
@@ -314,6 +324,11 @@ func TestScopedCheckout(t *testing.T) {
 			t.Fatalf("unexpected settlement %s/%s", paid.Status, paid.PaymentStatus)
 		}
 		deliver(paid, "order.confirmed")
+		checkReservation(paid, "committed")
+		if paid.CanRetry || paid.ReservationExpiresAt.IsZero() {
+			t.Fatal("confirmed order lost reservation deadline or allowed another payment")
+		}
+		storeRequest(buyer, pair, "POST", "/orders/"+o.ID.String()+"/payment-attempts", `{"method_id":"card"}`, 409)
 		verifyStore(pair, 1, quantities[pair]-2)
 		return paid
 	}
@@ -392,6 +407,8 @@ func TestScopedCheckout(t *testing.T) {
 	}
 	request(buyer, a, "POST", ownA+"/cancel", 204)
 	deliver(first, "order.cancelled")
+	checkReservation(first, "released")
+	checkReservation(second, "committed")
 	verifyStore(a, 0, quantities[a])
 	verifyStore(b, 1, quantities[b]-2)
 	if got := request(buyer, a, "GET", ownA, 200); got.Status != "cancelled" || got.PaymentStatus != "refunded" {

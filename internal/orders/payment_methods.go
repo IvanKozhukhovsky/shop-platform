@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"shop-platform/internal/common/paymentv2"
 	"shop-platform/internal/common/scope"
 )
@@ -17,7 +19,23 @@ func (s *Service) PaymentMethods(ctx context.Context, req *PaymentMethodsRequest
 	if !order.Valid() {
 		return paymentv2.Methods{}, ErrInvalidOrder
 	}
-	if err := s.priceBasket(ctx, order, req.Items); err != nil {
+	if req.OrderID != uuid.Nil {
+		if req.Currency != "" || req.Items != nil {
+			return paymentv2.Methods{}, ErrInvalidOrder
+		}
+		user, ok := ctx.Value(ownerKey{}).(uuid.UUID)
+		if !ok || user == uuid.Nil {
+			return paymentv2.Methods{}, ErrOrderNotFound
+		}
+		owned, err := s.repo.getOwnedOrder(ctx, req.OrderID, user)
+		if err != nil {
+			return paymentv2.Methods{}, err
+		}
+		if !owned.canRetry() {
+			return paymentv2.Methods{}, ErrAttemptConflict
+		}
+		order = owned
+	} else if err := s.priceBasket(ctx, order, req.Items); err != nil {
 		return paymentv2.Methods{}, err
 	}
 	return s.methods(ctx, paymentv2.MethodQuery{AmountMinor: order.TotalCents, Currency: order.Currency})

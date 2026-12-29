@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -24,7 +25,12 @@ type scopedOrders struct {
 	log    *zap.Logger
 }
 
-const paymentMethodsPath = "/payment-methods"
+const (
+	paymentMethodsPath  = "/payment-methods"
+	paymentAttemptsPath = "/payment-attempts"
+)
+
+var attemptKey = regexp.MustCompile(`^[!-~]{1,255}$`)
 
 // RegisterScopedOrders exposes buyer actions only. Payments commands remain
 // internal, and no wildcard route can forward a caller-selected service path.
@@ -39,6 +45,7 @@ func RegisterScopedOrders(r chi.Router, cfg *Config, log *zap.Logger) {
 	const path = scope.Prefix + "/orders"
 	r.Post(path, h.handle("orders.create", ""))
 	r.Post(path+paymentMethodsPath, h.handle("orders.create", paymentMethodsPath))
+	r.Post(path+"/{id}"+paymentAttemptsPath, h.handle("orders.create", paymentAttemptsPath))
 	r.Get(path+"/{id}", h.handle("orders.read", ""))
 	r.Post(path+"/{id}/cancel", h.handle("orders.cancel", ""))
 }
@@ -85,9 +92,26 @@ func (h *scopedOrders) authorizeAndCall(w http.ResponseWriter, r *http.Request, 
 	}
 	want := orderIdentity{Pair: pair, UserID: user}
 	path := pair.Path() + "/orders"
-	if permission == "orders.create" {
+	if suffix == paymentMethodsPath {
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		var quote struct {
+			OrderID uuid.UUID `json:"order_id"`
+		}
+		if err != nil || json.Unmarshal(data, &quote) != nil {
+			return http.StatusBadRequest, nil
+		}
+		if quote.OrderID != uuid.Nil {
+			// The retry quote discloses the original order amount. Orders
+			// verifies its owner and reservation before listing the methods.
+			if _, ok := h.access.UserToken(pair, "orders.read", user); !ok {
+				return http.StatusForbidden, nil
+			}
+		}
+		return h.call(r, http.MethodPost, path+suffix, token, want, bytes.NewReader(data))
+	}
+	if permission == "orders.create" && suffix == "" {
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		return h.call(r, http.MethodPost, path+suffix, token, want, r.Body)
+		return h.call(r, http.MethodPost, path, token, want, r.Body)
 	}
 
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -100,13 +124,42 @@ func (h *scopedOrders) authorizeAndCall(w http.ResponseWriter, r *http.Request, 
 	if !ok {
 		return http.StatusForbidden, nil
 	}
+	var attempt io.Reader
+	if suffix == paymentAttemptsPath {
+		attempt = decodeAttempt(w, r)
+		if attempt == nil {
+			return http.StatusBadRequest, nil
+		}
+	}
 	status, body := h.call(r, http.MethodGet, path, readToken, want, nil)
 	if permission == "orders.read" || status != http.StatusOK {
 		return status, body
 	}
 	// The gateway checked the read result. Orders rechecks ownership under
 	// its row lock before changing state.
+	if suffix == paymentAttemptsPath {
+		return h.call(r, http.MethodPost, path+suffix, token, want, attempt)
+	}
 	return h.call(r, http.MethodPost, path+"/cancel", token, want, nil)
+}
+
+func decodeAttempt(w http.ResponseWriter, r *http.Request) io.Reader {
+	var input struct {
+		MethodID string `json:"method_id"`
+		Token    string `json:"instrument_token,omitempty"`
+	}
+	keys := r.Header.Values("Idempotency-Key")
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	d.DisallowUnknownFields()
+	if len(keys) != 1 || !attemptKey.MatchString(keys[0]) || d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF ||
+		!paymentv2.ValidMethodID(input.MethodID) || !paymentv2.ValidInstrumentToken(input.Token) {
+		return nil
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return nil
+	}
+	return bytes.NewReader(raw)
 }
 
 func (h *scopedOrders) call(r *http.Request, method, path, token string, want orderIdentity, body io.Reader) (int, []byte) {
@@ -118,6 +171,9 @@ func (h *scopedOrders) call(r *http.Request, method, path, token string, want or
 	req.URL.Path = strings.TrimRight(req.URL.Path, "/") + path
 	req.URL.RawPath = ""
 	for _, name := range []string{"Content-Type", "Idempotency-Key", "X-Request-ID", "trace_id"} {
+		if method == http.MethodGet && name == "Idempotency-Key" {
+			continue
+		}
 		for _, value := range r.Header.Values(name) {
 			req.Header.Add(name, value)
 		}
@@ -132,7 +188,7 @@ func (h *scopedOrders) call(r *http.Request, method, path, token string, want or
 	if resp.StatusCode >= 400 && resp.StatusCode < 600 {
 		return resp.StatusCode, nil
 	}
-	if method == http.MethodPost && want.ID != uuid.Nil {
+	if method == http.MethodPost && strings.HasSuffix(path, "/cancel") {
 		if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
 			return resp.StatusCode, nil
 		}
@@ -140,7 +196,7 @@ func (h *scopedOrders) call(r *http.Request, method, path, token string, want or
 	}
 	isQuote := strings.HasSuffix(path, paymentMethodsPath)
 	expected := http.StatusOK
-	if method == http.MethodPost && !isQuote {
+	if method == http.MethodPost && !isQuote && want.ID == uuid.Nil {
 		expected = http.StatusCreated
 	}
 	if resp.StatusCode != expected {

@@ -131,7 +131,9 @@ func (s *Service) collectBacklogMetrics(ctx context.Context) error {
 			GROUP BY p.id
 		)
 		SELECT
-			GREATEST(0, extract(epoch FROM now() - (SELECT min(created_at) FROM payments.idempotency_keys WHERE response_status=0)))::float8,
+			GREATEST(0, extract(epoch FROM now() - LEAST(
+				(SELECT min(created_at) FROM payments.idempotency_keys WHERE response_status=0),
+				(SELECT min(created_at) FROM payments.late_settlements WHERE state<>'refunded'))))::float8,
 			GREATEST(0, extract(epoch FROM now() - (SELECT min(started_at) FROM active)))::float8,
 			GREATEST(0, extract(epoch FROM now() - (SELECT min(created_at) FROM payments.outbox WHERE processed_at IS NULL)))::float8
 	`).Scan(&unresolved, &pending, &outbox)

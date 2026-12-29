@@ -34,14 +34,17 @@
 
 | Метод и путь | Права |
 | --- | --- |
-| `POST /orders/payment-methods` | `orders.create` |
+| `POST /orders/payment-methods` | `orders.create`, с `order_id` также `orders.read` |
 | `POST /orders` | `orders.create` |
+| `POST /orders/{id}/payment-attempts` | `orders.read` и `orders.create` |
 | `GET /orders/{id}` | `orders.read` |
 | `POST /orders/{id}/cancel` | `orders.read` и `orders.cancel` |
 
 Перед оформлением отправьте в `POST /orders/payment-methods` корзину `items` с полями `product_id` и `qty`. Можно указать валюту `currency`. Orders рассчитывает сумму по каталогу магазина. Gateway сверяет магазин и возвращает сумму в минимальных денежных единицах `amount_minor`, валюту и список `methods`.
 
-Для `POST /orders` добавьте к корзине выбранный `method_id` и токен `instrument_token`, если у способа есть признак `instrument_required`. Поле `payment_method` сохранено для совместимости со старым карточным сценарием. При повторе оформления сохраняйте исходный `Idempotency-Key`. Действие покупателя `next_action` и актуальный статус запрашивайте через GET владельца. См. [пример витрины](../../examples/store-checkout/README.md).
+Для `POST /orders` добавьте к корзине выбранный `method_id`, подтверждённую сумму `expected_amount_minor` и токен `instrument_token`, если у способа есть признак `instrument_required`. Поле `payment_method` сохранено для совместимости со старым карточным сценарием. При повторе оформления сохраняйте исходный `Idempotency-Key`. Действие покупателя `next_action` и актуальный статус запрашивайте через GET владельца. См. [пример витрины](../../examples/store-checkout/README.md).
+
+До `reservation_expires_at` при `can_retry: true` запросите способы для уже созданного заказа через `POST /orders/payment-methods` с единственным полем `order_id`. Затем отправьте в `POST /orders/{id}/payment-attempts` выбранный `method_id` и при необходимости `instrument_token`. Для каждой новой попытки обязателен отдельный `Idempotency-Key`. При потере ответа повторите запрос с тем же ключом и телом. Gateway проверяет владельца перед запросом и сверяет идентификаторы в ответе. Успешный ответ 200 содержит текущий заказ. Оплату подтверждает его состояние.
 
 Пример структуры файла приведён с заполнителями. Замените их независимыми случайными токенами из хранилища секретов.
 

@@ -8,8 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-
-	"shop-platform/internal/common/scope"
 )
 
 // finish and the corresponding outbox insert are committed in the same transaction.
@@ -17,6 +15,7 @@ func (o *Order) finish(status OrderStatus, reason string) {
 	o.Status, o.reason = status, reason
 	o.paymentMethod, o.clientSecret, o.nextActionURL = "", "", ""
 	o.CancellationPending, o.command = false, ""
+	o.needsReview = false
 }
 
 func (o *Order) requestCancellation() error {
@@ -26,15 +25,22 @@ func (o *Order) requestCancellation() error {
 	if o.Status == OrderStatusFailed || (o.Status == OrderStatusConfirmed && o.LatestPaymentID == uuid.Nil) {
 		return ErrCancellationDeclined
 	}
-	if o.LatestPaymentID == uuid.Nil {
-		o.finish(OrderStatusCancelled, "user_cancelled")
+	if o.LatestPaymentID == uuid.Nil || (o.Valid() && (o.PaymentStatus == "failed" || o.PaymentStatus == "voided" ||
+		(o.command == authorize && o.commandTries == 0))) {
+		// The row lock prevents a worker from claiming an unsent command.
+		o.finish(OrderStatusCancelled, o.cancellationReason())
 		return nil
 	}
 	o.CancellationPending = true
+	o.needsReview = false
 	o.cancellationAttempt++
 	switch {
 	case o.command == authorize:
 		// Reconcile the same attempt first, even when the HTTP response was lost.
+	case o.Valid() && (o.PaymentStatus == "processing" || o.PaymentStatus == "capturing" ||
+		o.PaymentStatus == "refund_pending" || o.PaymentStatus == "void_pending"):
+		// Poll the recorded operation. A second command may not supersede it.
+		o.command = ""
 	case o.Status == OrderStatusConfirmed || o.PaymentStatus == "captured":
 		o.command = refund
 	default:
@@ -43,7 +49,17 @@ func (o *Order) requestCancellation() error {
 	return nil
 }
 
+func (o *Order) cancellationReason() string {
+	if o.Status == OrderStatusPending && o.expired() {
+		return "reservation_expired"
+	}
+	return "user_cancelled"
+}
+
 func (o *Order) declineCancellation() {
+	if o.Status == OrderStatusPending && o.expired() {
+		o.needsReview = true
+	}
 	if o.command == refund || o.PaymentStatus == "refund_pending" {
 		o.PaymentStatus = "captured"
 	}
@@ -59,7 +75,7 @@ func (o *Order) applyPaymentStatus(status string) {
 	if status == "refunded" {
 		if o.CancellationPending && (o.command == refund || o.PaymentStatus == "refund_pending") {
 			o.PaymentStatus = status
-			o.finish(OrderStatusCancelled, "user_cancelled")
+			o.finish(OrderStatusCancelled, o.cancellationReason())
 		}
 		return
 	}
@@ -87,8 +103,11 @@ func (o *Order) applyPaymentStatus(status string) {
 		}
 	case "failed", "voided":
 		o.PaymentStatus = status
-		if o.CancellationPending {
-			o.finish(OrderStatusCancelled, "user_cancelled")
+		if o.CancellationPending || o.expired() {
+			o.finish(OrderStatusCancelled, o.cancellationReason())
+		} else if o.Valid() && !o.ReservationExpiresAt.IsZero() {
+			// A confirmed failure ends this attempt, not the reservation.
+			o.paymentMethod, o.command, o.needsReview = "", "", false
 		} else {
 			o.finish(OrderStatusFailed, "payment_"+status)
 		}
@@ -160,6 +179,15 @@ func (s *Service) dispatch(ctx context.Context, id uuid.UUID) error {
 		if err != nil {
 			return err
 		}
+		if sent.Valid() && (sent.commandTries > 1 || sent.expired() && (sent.command == authorize || sent.command == capture)) {
+			handled, err := s.recoverCommand(ctx, sent)
+			if err != nil {
+				return err
+			}
+			if handled {
+				continue
+			}
+		}
 		response, err := s.paymentClient.Execute(ctx, sent)
 		if err != nil {
 			return fmt.Errorf("%s payment: %w", sent.command, err)
@@ -185,21 +213,8 @@ func (s *Service) RetryPayments(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, pair := range s.repo.pairs {
-				ctx := scope.WithContext(ctx, pair)
-				ids, err := s.repo.dueCommands(ctx)
-				if err != nil {
-					s.logger.Error("load payment commands", zap.Error(err))
-					continue
-				}
-				for _, id := range ids {
-					if ctx.Err() != nil {
-						return
-					}
-					if err := s.dispatch(ctx, id); err != nil {
-						s.logger.Warn("retry payment command", zap.String("order_id", id.String()), zap.Error(err))
-					}
-				}
+			if err := s.ProcessDuePayments(ctx); err != nil {
+				s.logger.Warn("payment recovery incomplete", zap.Error(err))
 			}
 		}
 	}

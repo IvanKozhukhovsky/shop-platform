@@ -129,6 +129,7 @@ func main() {
 	metrics := orders.NewMetrics()
 
 	service := orders.NewService(repo, log, metrics, paymentClient, catalogClient, cfg.Currency)
+	service.SetReservationTTL(cfg.ReservationTTL)
 	handler := orders.NewHandler(service, log, metrics)
 
 	// Setup Kafka consumer for inventory and payments events
@@ -277,6 +278,7 @@ func main() {
 }
 
 type config struct {
+	ReservationTTL                              time.Duration
 	OrdersAccess, PaymentsAccess, CatalogAccess *scope.Policy
 	Currency                                    string
 	PaymentsToken                               string
@@ -298,6 +300,13 @@ func (c *config) validate() error {
 		return fmt.Errorf("invalid ORDERS_CURRENCY")
 	}
 	var err error
+	c.ReservationTTL = orders.DefaultReservationTTL
+	if raw := os.Getenv("ORDERS_RESERVATION_TTL"); raw != "" {
+		c.ReservationTTL, err = time.ParseDuration(raw)
+		if err != nil || c.ReservationTTL <= 0 {
+			return fmt.Errorf("invalid ORDERS_RESERVATION_TTL")
+		}
+	}
 	c.OrdersAccess, err = scope.Load(os.Getenv("ORDERS_ACCESS_FILE"))
 	if err != nil {
 		return err
