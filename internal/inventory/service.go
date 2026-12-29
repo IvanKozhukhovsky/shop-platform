@@ -68,7 +68,10 @@ func (s *Service) HandleOrderTerminal(ctx context.Context, orderID uuid.UUID, so
 }
 
 func (s *Service) HandleOrderCreated(ctx context.Context, eventData *OrderCreatedEventData, traceID string) error {
-	req := &CreateReservationRequest{OrderID: eventData.OrderID, Items: eventData.Items}
+	if (eventData.ApplicationID == uuid.Nil) != (eventData.ShopID == uuid.Nil) {
+		return errors.New("incomplete order scope")
+	}
+	req := &CreateReservationRequest{pair: eventData.Pair, OrderID: eventData.OrderID, Items: eventData.Items}
 	_, err := s.reserve(ctx, ordersReservation, req, "", traceID)
 	if errors.Is(err, ErrInsufficientStock) || errors.Is(err, ErrOrderReleased) {
 		// A durable rejection or a cancellation was already recorded. Only

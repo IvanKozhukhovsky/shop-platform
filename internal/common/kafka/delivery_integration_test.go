@@ -3,6 +3,7 @@
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -147,5 +148,56 @@ func TestKafkaDelivery(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("missing dead letter")
+	}
+}
+
+func TestScopedPaymentDelivery(t *testing.T) {
+	brokers, log := testBroker(t), zaptest.NewLogger(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	events, err := NewProducer(brokers, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+	paid := paymentExample(t)
+	foreign, err := paid.ToJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const group = "orders-store-a"
+	// Bypass application-side validation to simulate a producer publishing
+	// another shop's event on this shop's topic.
+	foreign = bytes.Replace(foreign, []byte(`"shop_id":"00000002`), []byte(`"shop_id":"00000008`), 1)
+	_, _, err = events.producer.SendMessage(&sarama.ProducerMessage{
+		Topic: cardTopic, Key: sarama.StringEncoder(paid.AggregateID), Value: sarama.ByteEncoder(foreign),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := events.PublishEvent(ctx, cardTopic, &paid); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewConsumer(brokers, group, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer cancel()
+	received := make(chan Event, 2)
+	handler := NewConsumerGroupHandler(func(_ context.Context, event *Event) error {
+		received <- *event
+		return nil
+	}, log)
+	if err := reader.Consume(ctx, []string{cardTopic}, handler); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-received:
+		if got.Topic != cardTopic || got.EventID != paid.EventID || !bytes.Equal(got.Data, paid.Data) {
+			t.Fatal("wrong source or cross-shop message delivered")
+		}
+	case <-ctx.Done():
+		t.Fatal("valid payment was not delivered")
 	}
 }

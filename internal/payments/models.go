@@ -3,6 +3,8 @@ package payments
 import (
 	"time"
 
+	"shop-platform/internal/common/scope"
+
 	"github.com/google/uuid"
 )
 
@@ -23,18 +25,22 @@ const (
 
 // Payment represents a payment record
 type Payment struct {
-	ID            uuid.UUID
-	OrderID       uuid.UUID
-	AmountCents   int
-	Currency      string
-	Status        PaymentStatus
-	ProviderName  ProviderName
-	TransactionID string // PSP reference (e.g. Stripe PaymentIntent id)
-	RefundID      string
-	RefundKeyHash string
-	PaymentMethod string // optional, provider-specific token/id from client
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	scope.Pair
+	ExternalOrderID, MethodID, CaptureMode string
+	Version                                int64
+	LastOperationID                        uuid.UUID
+	ID                                     uuid.UUID
+	OrderID                                uuid.UUID
+	AmountCents                            int
+	Currency                               string
+	Status                                 PaymentStatus
+	ProviderName                           ProviderName
+	TransactionID                          string // PSP reference (e.g. Stripe PaymentIntent id)
+	RefundID                               string
+	RefundKeyHash                          string
+	PaymentMethod                          string // optional, provider-specific token/id from client
+	CreatedAt                              time.Time
+	UpdatedAt                              time.Time
 }
 
 // AuthorizeRequest represents request for payment authorization
@@ -75,6 +81,7 @@ type ErrorResponse struct {
 
 // OutboxRecord represents an outbox record for event publishing
 type OutboxRecord struct {
+	scope.Pair
 	EventID     uuid.UUID
 	ID          int64
 	AggregateID uuid.UUID

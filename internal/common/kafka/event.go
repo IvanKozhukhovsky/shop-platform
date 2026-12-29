@@ -9,6 +9,8 @@ import (
 
 // Event представляет событие в формате платформы
 type Event struct {
+	// Topic is the broker-supplied source. A JSON field cannot set it.
+	Topic         string          `json:"-"`
 	EventType     string          `json:"event_type"`
 	EventID       string          `json:"event_id"`
 	AggregateID   string          `json:"aggregate_id"`

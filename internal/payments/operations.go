@@ -14,6 +14,8 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common/idempotency"
+	"shop-platform/internal/common/paymentv2"
+	"shop-platform/internal/common/scope"
 )
 
 var (
@@ -30,6 +32,9 @@ const (
 )
 
 type operation struct {
+	scope.Pair
+	Create               *paymentv2.Create
+	V2                   paymentv2.Payment
 	Key, Kind, Hash      string
 	ID, Lease, PaymentID uuid.UUID
 	Payment              *Payment
@@ -65,8 +70,8 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 				op.PaymentID = uuid.New()
 			}
 			tag, err := tx.Exec(ctx, `INSERT INTO payments.idempotency_keys
-               (key,operation,request_hash,payment_id,response_status,response_body)
-               VALUES ($1,$2,$3,$4,0,'{}') ON CONFLICT DO NOTHING`, op.Key, op.Kind, op.Hash, op.PaymentID)
+               (key,operation,request_hash,payment_id,response_status,response_body,application_id,shop_id)
+               VALUES ($1,$2,$3,$4,0,'{}',$5,$6) ON CONFLICT DO NOTHING`, op.Key, op.Kind, op.Hash, op.PaymentID, op.ApplicationID, op.ShopID)
 			if err != nil {
 				return err
 			}
@@ -74,12 +79,12 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 		}
 		var hash, kind string
 		var body []byte
-		var busy, expired bool
+		var busy, expired, replayExpired bool
 		err := tx.QueryRow(ctx, `SELECT COALESCE(request_hash,''),COALESCE(operation,''),operation_id,
            COALESCE(payment_id,'00000000-0000-0000-0000-000000000000'::uuid),
-           response_status,response_body,COALESCE(retry_at>now(),false),created_at < now()-interval '23 hours'
-           FROM payments.idempotency_keys WHERE key=$1 FOR UPDATE`, op.Key).
-			Scan(&hash, &kind, &op.ID, &op.PaymentID, &op.Code, &body, &busy, &expired)
+           response_status,response_body,COALESCE(retry_at>now(),false),created_at < now()-interval '23 hours',COALESCE(expires_at<=now(),false)
+           FROM payments.idempotency_keys WHERE key=$1 AND application_id=$2 AND shop_id=$3 FOR UPDATE`, op.Key, op.ApplicationID, op.ShopID).
+			Scan(&hash, &kind, &op.ID, &op.PaymentID, &op.Code, &body, &busy, &expired, &replayExpired)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errBusy
 		}
@@ -88,10 +93,25 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 		}
 		// Entries created before migration 005 lack a fingerprint. Never replay one
 		// against a possibly unrelated command or silently repeat a charge.
+		if op.Valid() && replayExpired && op.Code != 0 {
+			return errKeyExpired
+		}
 		if op.Hash != hash || op.Kind != kind || hash == "" {
 			return errConflict
 		}
 		if op.Code != 0 {
+			if op.Valid() {
+				if err := json.Unmarshal(body, &op.V2); err != nil {
+					return err
+				}
+				if op.V2.Data.Pair != op.Pair || op.V2.Data.PaymentID != op.PaymentID || op.V2.Data.OperationID != op.ID {
+					return errConflict
+				}
+				if op.V2.Data.Status == "requires_action" && (op.V2.NextAction == nil || !op.V2.NextAction.ExpiresAt.After(time.Now())) {
+					return &stateConflict{PaymentStatusRequiresAction}
+				}
+				return nil
+			}
 			return json.Unmarshal(body, &op.Response)
 		}
 		if busy {
@@ -106,9 +126,13 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 			if s.registry.DefaultName() == ProviderStripe && !stripeMethod.MatchString(req.PaymentMethod) {
 				return ErrPaymentMethodRequired
 			}
-			tag, err := tx.Exec(ctx, `INSERT INTO payments.payments(id,order_id,amount_cents,currency,provider_name,payment_method)
-                VALUES($1,$2,$3,$4,$5,NULLIF($6,'')) ON CONFLICT (id) DO NOTHING`,
-				op.PaymentID, req.OrderID, req.AmountCents, req.Currency, s.registry.DefaultName(), req.PaymentMethod)
+			var external *string
+			if op.Valid() {
+				external = &op.Create.ExternalOrderID
+			}
+			tag, err := tx.Exec(ctx, `INSERT INTO payments.payments(id,order_id,amount_cents,currency,provider_name,payment_method,application_id,shop_id,external_order_id)
+                VALUES($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,$9) ON CONFLICT DO NOTHING`,
+				op.PaymentID, req.OrderID, req.AmountCents, req.Currency, s.registry.DefaultName(), req.PaymentMethod, op.ApplicationID, op.ShopID, external)
 			if err != nil {
 				return err
 			}
@@ -116,7 +140,7 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 				return errConflict
 			}
 		}
-		p, err := lockPayment(ctx, tx, op.PaymentID)
+		p, err := lockPayment(ctx, tx, op.PaymentID, op.Pair)
 		if err != nil {
 			return err
 		}
@@ -125,7 +149,7 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 		}
 		op.Payment = p
 		op.Lease = uuid.New()
-		_, err = tx.Exec(ctx, `UPDATE payments.idempotency_keys SET lease_id=$2,retry_at=now()+interval '45 seconds' WHERE key=$1`, op.Key, op.Lease)
+		_, err = tx.Exec(ctx, `UPDATE payments.idempotency_keys SET lease_id=$2,retry_at=now()+interval '45 seconds' WHERE operation_id=$1`, op.ID, op.Lease)
 		return err
 	})
 }
@@ -134,7 +158,7 @@ func (s *Service) release(op *operation) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_, err := s.repo.db.Exec(ctx, `UPDATE payments.idempotency_keys SET lease_id=NULL,retry_at=now()+interval '2 seconds'
-        WHERE key=$1 AND lease_id=$2 AND response_status=0`, op.Key, op.Lease)
+        WHERE operation_id=$1 AND lease_id=$2 AND response_status=0`, op.ID, op.Lease)
 	if err != nil {
 		s.logger.Error("cannot release payment operation", zap.Error(err))
 	}
@@ -143,13 +167,13 @@ func (s *Service) release(op *operation) {
 func (s *Service) complete(ctx context.Context, op *operation, result *ProviderResult, declined bool) error {
 	return pgx.BeginFunc(ctx, s.repo.db, func(tx pgx.Tx) error {
 		var lease uuid.UUID
-		if err := tx.QueryRow(ctx, `SELECT lease_id FROM payments.idempotency_keys WHERE key=$1 FOR UPDATE`, op.Key).Scan(&lease); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT lease_id FROM payments.idempotency_keys WHERE key=$1 AND application_id=$2 AND shop_id=$3 FOR UPDATE`, op.Key, op.ApplicationID, op.ShopID).Scan(&lease); err != nil {
 			return err
 		}
 		if lease != op.Lease {
 			return errBusy
 		}
-		p, err := lockPayment(ctx, tx, op.PaymentID)
+		p, err := lockPayment(ctx, tx, op.PaymentID, op.Pair)
 		if err != nil {
 			return err
 		}
@@ -165,6 +189,9 @@ func (s *Service) complete(ctx context.Context, op *operation, result *ProviderR
 		if result.RefundID != "" {
 			p.RefundID = result.RefundID
 		}
+		if p.Valid() {
+			return finishV2(ctx, tx, p, op, result, declined)
+		}
 		if err := transition(ctx, tx, p, result.Status, declined && op.Kind == refund); err != nil {
 			return err
 		}
@@ -179,7 +206,7 @@ func (s *Service) complete(ctx context.Context, op *operation, result *ProviderR
 			op.Code = http.StatusPaymentRequired
 		}
 		_, err = tx.Exec(ctx, `UPDATE payments.idempotency_keys SET response_status=$2,response_body=$3,
-            expires_at=$4,retry_at=NULL,lease_id=NULL WHERE key=$1`, op.Key, op.Code, op.Response, time.Now().Add(s.idempotencyTTL))
+            expires_at=$4,retry_at=NULL,lease_id=NULL WHERE operation_id=$1`, op.ID, op.Code, op.Response, time.Now().Add(s.idempotencyTTL))
 		return err
 	})
 }
@@ -194,20 +221,30 @@ func pending(st PaymentStatus) bool {
 
 // The provider result and its outbox entry must be committed together. Only
 // non-sensitive fields may be sent to consumers, never payment tokens or client secrets.
-func transition(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus, refundFailed bool) error {
+func saveStatus(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus) error {
 	_, err := tx.Exec(ctx, `UPDATE payments.payments SET status=$2,transaction_id=NULLIF($3,''),refund_id=NULLIF($4,''),
         refund_key_hash=NULLIF($5,''),updated_at=now(),payment_method=NULL,
         next_check_at=CASE WHEN $6 THEN now()+interval '1 minute' END,
         authorized_at=CASE WHEN $2='authorized' THEN now() ELSE authorized_at END,
         captured_at=CASE WHEN $2='captured' THEN COALESCE(captured_at,now()) ELSE captured_at END,
         refunded_at=CASE WHEN $2='refunded' THEN now() ELSE refunded_at END
-        WHERE id=$1`, p.ID, status, p.TransactionID, p.RefundID, p.RefundKeyHash, pending(status))
+        WHERE id=$1 AND application_id=$7 AND shop_id=$8`, p.ID, status, p.TransactionID, p.RefundID, p.RefundKeyHash, pending(status), p.ApplicationID, p.ShopID)
 	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func transition(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus, refundFailed bool) error {
+	if p.Valid() {
+		return settleV2(ctx, tx, p, status, refundFailed)
+	}
+	if err := saveStatus(ctx, tx, p, status); err != nil {
 		return err
 	}
 	if p.Status == PaymentStatusRequiresAction && status != p.Status {
 		// Do not retain credentials for a challenge that is no longer active.
-		_, err = tx.Exec(ctx, `UPDATE payments.idempotency_keys
+		_, err := tx.Exec(ctx, `UPDATE payments.idempotency_keys
 			SET response_body=response_body-'client_secret'-'next_action_url'
 			WHERE payment_id=$1 AND operation='authorize' AND response_status=202`, p.ID)
 		if err != nil {
@@ -234,6 +271,6 @@ func transition(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus
 	if p.RefundKeyHash != "" {
 		data["operation_key_sha256"] = p.RefundKeyHash
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO payments.outbox(aggregate_id,event_type,payload) VALUES ($1,$2,$3)`, p.ID, name, data)
+	_, err := tx.Exec(ctx, `INSERT INTO payments.outbox(aggregate_id,event_type,payload) VALUES ($1,$2,$3)`, p.ID, name, data)
 	return err
 }

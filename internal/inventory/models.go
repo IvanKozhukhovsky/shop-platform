@@ -3,6 +3,8 @@ package inventory
 import (
 	"time"
 
+	"shop-platform/internal/common/scope"
+
 	"github.com/google/uuid"
 )
 
@@ -47,6 +49,7 @@ type AdjustStockResponse struct {
 
 // CreateReservationRequest represents request to create a reservation
 type CreateReservationRequest struct {
+	pair    scope.Pair
 	OrderID uuid.UUID                `json:"order_id"`
 	Items   []ReservationItemRequest `json:"items"`
 }
@@ -88,8 +91,17 @@ func (r *Reservation) ToResponse() ReservationResponse {
 
 // OrderCreatedEventData represents data from order.created event
 type OrderCreatedEventData struct {
+	scope.Pair
 	OrderID    uuid.UUID                `json:"order_id"`
 	UserID     uuid.UUID                `json:"user_id"`
 	Items      []ReservationItemRequest `json:"items"`
 	TotalCents int                      `json:"total_cents"`
+}
+
+func (req *CreateReservationRequest) eventData(data map[string]any) map[string]any {
+	if req.pair.Valid() {
+		data["application_id"] = req.pair.ApplicationID
+		data["shop_id"] = req.pair.ShopID
+	}
+	return data
 }

@@ -97,27 +97,8 @@ func (s *Service) execute(ctx context.Context, kind string, id uuid.UUID, req *A
 		return nil, err
 	}
 	op := &operation{Key: key, Kind: kind, PaymentID: id, Hash: idempotency.HashKey(string(body))}
-	// The other worker may be about to persist our response. Wait without holding
-	// a pool connection, then ask the caller to retry if the provider is slow.
-	until := time.Now().Add(6 * time.Second)
-	for {
-		err = s.reserve(ctx, op, req, false)
-		if !errors.Is(err, errBusy) || time.Now().After(until) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	if err != nil {
+	if err := s.perform(ctx, op, req); err != nil {
 		return nil, err
-	}
-	if op.Code == 0 {
-		if err := s.run(ctx, op); err != nil {
-			return nil, err
-		}
 	}
 	if op.Code == http.StatusPaymentRequired {
 		switch kind {
@@ -174,4 +155,31 @@ func (s *Service) run(ctx context.Context, op *operation) (err error) {
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	return s.complete(finish, op, result, declined)
+}
+
+func (s *Service) perform(ctx context.Context, op *operation, req *AuthorizeRequest) error {
+	// The other worker may be about to persist our response. Wait without holding
+	// a pool connection, then ask the caller to retry if the provider is slow.
+	var err error
+	until := time.Now().Add(6 * time.Second)
+	for {
+		err = s.reserve(ctx, op, req, false)
+		if !errors.Is(err, errBusy) || time.Now().After(until) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if op.Code == 0 {
+		if err := s.run(ctx, op); err != nil {
+			return err
+		}
+	}
+	return nil
 }

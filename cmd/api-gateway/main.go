@@ -205,14 +205,16 @@ func newRouter(cfg *gateway.Config, log *zap.Logger, serviceName string) http.Ha
 			r.Mount("/", inventoryProxy)
 		})
 
-		r.Route("/orders", func(r chi.Router) {
-			r.Mount("/", ordersProxy.RoutePrefix("/orders"))
-		})
-
-		r.Route("/api/v1/orders", func(r chi.Router) {
-			// Don't strip prefix - orders-service expects full path
-			r.Mount("/", ordersProxy)
-		})
+		if cfg.OrdersAccess != nil {
+			gateway.RegisterScopedOrders(r, cfg, log)
+		} else {
+			r.Route("/orders", func(r chi.Router) {
+				r.Mount("/", ordersProxy.RoutePrefix("/orders"))
+			})
+			r.Route("/api/v1/orders", func(r chi.Router) {
+				r.Mount("/", ordersProxy)
+			})
+		}
 
 		r.Route("/notifications", func(r chi.Router) {
 			r.Mount("/", notificationsProxy.RoutePrefix("/notifications"))

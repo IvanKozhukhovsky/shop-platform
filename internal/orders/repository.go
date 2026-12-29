@@ -1,16 +1,20 @@
 package orders
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 var (
@@ -20,23 +24,52 @@ var (
 
 // Repository handles database operations for orders
 type Repository struct {
+	pairs  []scope.Pair
 	pool   *pgxpool.Pool
 	logger *zap.Logger
 }
 
 // NewRepository creates a new orders repository
 func NewRepository(pool *pgxpool.Pool, logger *zap.Logger) *Repository {
-	return &Repository{
-		pool:   pool,
-		logger: logger,
+	return NewScopedRepository(pool, logger, []scope.Pair{{}})
+}
+
+func NewScopedRepository(pool *pgxpool.Pool, logger *zap.Logger, pairs []scope.Pair) *Repository {
+	return &Repository{pool: pool, logger: logger, pairs: slices.Clone(pairs)}
+}
+
+// ValidateScopes prevents either deployment from consuming work left by the other.
+func (r *Repository) ValidateScopes(ctx context.Context) error {
+	legacy := slices.Contains(r.pairs, scope.Pair{})
+	if len(r.pairs) == 0 || (legacy && len(r.pairs) != 1) {
+		return errors.New("invalid Orders deployment scopes")
 	}
+	rows, err := r.pool.Query(ctx, `SELECT application_id,shop_id FROM orders.orders
+        UNION SELECT application_id,shop_id FROM orders.outbox
+        UNION SELECT application_id,shop_id FROM orders.payment_inbox`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p scope.Pair
+		if err := rows.Scan(&p.ApplicationID, &p.ShopID); err != nil {
+			return err
+		}
+		if !slices.Contains(r.pairs, p) {
+			return errors.New("orders deployment scope does not match stored data")
+		}
+	}
+	return rows.Err()
 }
 
 func (r *Repository) checkoutOrder(ctx context.Context, userID uuid.UUID, fingerprint checkout) (*Order, error) {
 	var id uuid.UUID
 	var same bool
+	pair := scope.FromContext(ctx)
 	err := r.pool.QueryRow(ctx, `SELECT id, checkout_request_hash=$3 FROM orders
-        WHERE user_id=$1 AND checkout_key_hash=$2`, userID, fingerprint.keyHash, fingerprint.requestHash).Scan(&id, &same)
+        WHERE user_id=$1 AND checkout_key_hash=$2 AND application_id=$4 AND shop_id=$5`,
+		userID, fingerprint.keyHash, fingerprint.requestHash, pair.ApplicationID, pair.ShopID).Scan(&id, &same)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrOrderNotFound
 	}
@@ -57,15 +90,18 @@ func (r *Repository) checkoutOrder(ctx context.Context, userID uuid.UUID, finger
 
 // CreateOrderWithOutbox creates an order with items and writes an event to outbox in a transaction
 func (r *Repository) CreateOrderWithOutbox(ctx context.Context, order *Order, fingerprint checkout, eventData map[string]interface{}) error {
+	if order.Pair != scope.FromContext(ctx) || !slices.Contains(r.pairs, order.Pair) {
+		return ErrInvalidOrder
+	}
 	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
 		// Insert order
 		tag, err := tx.Exec(ctx,
 			`INSERT INTO orders (id, user_id, status, total_cents, currency, payment_method, created_at, updated_at,
-             checkout_key_hash, checkout_request_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9,''), NULLIF($10,''))
-             ON CONFLICT (user_id,checkout_key_hash) DO NOTHING`,
+             checkout_key_hash, checkout_request_hash, application_id, shop_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9,''), NULLIF($10,''),$11,$12)
+             ON CONFLICT ON CONSTRAINT orders_checkout_key DO NOTHING`,
 			order.ID, order.UserID, order.Status, order.TotalCents, order.Currency, order.paymentMethod, order.CreatedAt, order.UpdatedAt,
-			fingerprint.keyHash, fingerprint.requestHash,
+			fingerprint.keyHash, fingerprint.requestHash, order.ApplicationID, order.ShopID,
 		)
 		if err != nil {
 			return err
@@ -92,11 +128,17 @@ func (r *Repository) CreateOrderWithOutbox(ctx context.Context, order *Order, fi
 }
 
 func addEvent(ctx context.Context, tx pgx.Tx, eventType string, data map[string]interface{}) error {
+	pair := scope.FromContext(ctx)
+	if pair.Valid() {
+		data["application_id"] = pair.ApplicationID
+		data["shop_id"] = pair.ShopID
+	}
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO outbox (aggregate, event_type, payload) VALUES ('order',$1,$2)`, eventType, payload)
+	_, err = tx.Exec(ctx, `INSERT INTO outbox (aggregate, event_type, payload,application_id,shop_id) VALUES ('order',$1,$2,$3,$4)`,
+		eventType, payload, pair.ApplicationID, pair.ShopID)
 	return err
 }
 
@@ -109,19 +151,24 @@ func nullUUID(u uuid.UUID) interface{} {
 
 const orderColumns = `id, user_id, status, total_cents, currency, latest_payment_id,
     payment_status, payment_method, client_secret, next_action_url, cancellation_pending,
-    cancellation_attempt, payment_command, created_at, updated_at`
+    cancellation_attempt, payment_command, created_at, updated_at, application_id, shop_id,
+    payment_version, payment_operation_id, payment_operation`
 
 func scanOrder(row pgx.Row) (*Order, error) {
 	var order Order
-	var paymentID pgtype.UUID
+	var paymentID, operationID pgtype.UUID
 	err := row.Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &paymentID,
 		&order.PaymentStatus, &order.paymentMethod, &order.clientSecret, &order.nextActionURL,
-		&order.CancellationPending, &order.cancellationAttempt, &order.command, &order.CreatedAt, &order.UpdatedAt)
+		&order.CancellationPending, &order.cancellationAttempt, &order.command, &order.CreatedAt, &order.UpdatedAt,
+		&order.ApplicationID, &order.ShopID, &order.paymentVersion, &operationID, &order.operation)
 	if err == pgx.ErrNoRows {
 		return nil, ErrOrderNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if operationID.Valid {
+		order.operationID = uuid.UUID(operationID.Bytes)
 	}
 	if paymentID.Valid {
 		order.LatestPaymentID = uuid.UUID(paymentID.Bytes)
@@ -130,7 +177,9 @@ func scanOrder(row pgx.Row) (*Order, error) {
 }
 
 func (r *Repository) getOwnedOrder(ctx context.Context, orderID, userID uuid.UUID) (*Order, error) {
-	order, err := scanOrder(r.pool.QueryRow(ctx, `SELECT `+orderColumns+` FROM orders WHERE id=$1 AND user_id=$2`, orderID, userID))
+	pair := scope.FromContext(ctx)
+	order, err := scanOrder(r.pool.QueryRow(ctx, `SELECT `+orderColumns+` FROM orders
+        WHERE id=$1 AND user_id=$2 AND application_id=$3 AND shop_id=$4`, orderID, userID, pair.ApplicationID, pair.ShopID))
 	if err != nil {
 		return nil, err
 	}
@@ -161,10 +210,12 @@ func (r *Repository) matchesItems(ctx context.Context, id uuid.UUID, items []Ord
 }
 
 func (r *Repository) items(ctx context.Context, orderID uuid.UUID) ([]OrderItem, error) {
+	pair := scope.FromContext(ctx)
 	rows, err := r.pool.Query(ctx,
-		`SELECT order_id, product_id, qty, price_cents
-		 FROM order_items WHERE order_id = $1`,
-		orderID,
+		`SELECT i.order_id, i.product_id, i.qty, i.price_cents
+         FROM order_items i JOIN orders o ON o.id=i.order_id
+         WHERE i.order_id=$1 AND o.application_id=$2 AND o.shop_id=$3`,
+		orderID, pair.ApplicationID, pair.ShopID,
 	)
 	if err != nil {
 		return nil, err
@@ -182,19 +233,46 @@ func (r *Repository) items(ctx context.Context, orderID uuid.UUID) ([]OrderItem,
 	return items, rows.Err()
 }
 
+type paymentReceipt struct {
+	id     uuid.UUID
+	digest [32]byte
+}
+
+// The receipt and order projection commit in the same transaction, even
+// when an HTTP response has already applied this revision.
+func (e *paymentReceipt) record(ctx context.Context, tx pgx.Tx, pair scope.Pair) (bool, error) {
+	tag, err := tx.Exec(ctx, `INSERT INTO orders.payment_inbox(application_id,shop_id,event_id,digest)
+        VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, pair.ApplicationID, pair.ShopID, e.id, e.digest[:])
+	if err != nil || tag.RowsAffected() == 1 {
+		return err == nil, err
+	}
+	var digest []byte
+	err = tx.QueryRow(ctx, `SELECT digest FROM orders.payment_inbox WHERE application_id=$1 AND shop_id=$2 AND event_id=$3`, pair.ApplicationID, pair.ShopID, e.id).Scan(&digest)
+	if err == nil && !bytes.Equal(digest, e.digest[:]) {
+		err = errors.New("conflicting payment event ID")
+	}
+	return false, err
+}
+
 // transition serializes HTTP cancellation, payment responses and Kafka events.
 // The callback only changes local state. Never hold a DB lock during a network call.
-func (r *Repository) transition(ctx context.Context, id uuid.UUID, apply func(*Order) error) (*Order, OrderStatus, error) {
+func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paymentReceipt, apply func(*Order) error) (*Order, OrderStatus, error) {
+	pair := scope.FromContext(ctx)
 	var order *Order
 	var previous OrderStatus
 	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
 		var err error
-		order, err = scanOrder(tx.QueryRow(ctx, `SELECT `+orderColumns+` FROM orders WHERE id=$1 FOR UPDATE`, id))
+		order, err = scanOrder(tx.QueryRow(ctx, `SELECT `+orderColumns+` FROM orders WHERE id=$1 AND application_id=$2 AND shop_id=$3 FOR UPDATE`, id, pair.ApplicationID, pair.ShopID))
 		if err != nil {
 			return err
 		}
 		before := order.orderState
 		previous = before.Status
+		if receipt != nil {
+			if fresh, err := receipt.record(ctx, tx, pair); !fresh || err != nil {
+				return err
+			}
+		}
 		if err := apply(order); err != nil {
 			return err
 		}
@@ -205,9 +283,11 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, apply func(*O
             payment_method=$5, client_secret=$6, next_action_url=$7, cancellation_pending=$8,
             cancellation_attempt=$9, payment_command=$10,
             command_at=CASE WHEN payment_command <> $10 THEN now() ELSE command_at END,
-            updated_at=now() WHERE id=$1`,
+            payment_version=$11,payment_operation_id=$12,payment_operation=$13,
+            updated_at=now() WHERE id=$1 AND application_id=$14 AND shop_id=$15`,
 			id, order.Status, nullUUID(order.LatestPaymentID), order.PaymentStatus, order.paymentMethod,
-			order.clientSecret, order.nextActionURL, order.CancellationPending, order.cancellationAttempt, order.command)
+			order.clientSecret, order.nextActionURL, order.CancellationPending, order.cancellationAttempt, order.command,
+			order.paymentVersion, nullUUID(order.operationID), order.operation, pair.ApplicationID, pair.ShopID)
 		if err != nil || order.Status == previous {
 			return err
 		}
@@ -229,13 +309,15 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, apply func(*O
 // Lease one persisted command. A crash or timeout makes the same idempotent
 // operation eligible for another worker after the lease expires.
 func (r *Repository) claimCommand(ctx context.Context, id uuid.UUID) (*Order, error) {
+	pair := scope.FromContext(ctx)
 	return scanOrder(r.pool.QueryRow(ctx, `UPDATE orders SET command_at=now()+interval '30 seconds'
-        WHERE id=$1 AND payment_command <> '' AND command_at <= now() RETURNING `+orderColumns, id))
+        WHERE id=$1 AND application_id=$2 AND shop_id=$3 AND payment_command <> '' AND command_at <= now() RETURNING `+orderColumns, id, pair.ApplicationID, pair.ShopID))
 }
 
 func (r *Repository) dueCommands(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := r.pool.Query(ctx, `SELECT id FROM orders WHERE payment_command <> '' AND command_at <= now()
-        ORDER BY command_at LIMIT 32`)
+	pair := scope.FromContext(ctx)
+	rows, err := r.pool.Query(ctx, `SELECT id FROM orders WHERE application_id=$1 AND shop_id=$2 AND payment_command <> '' AND command_at <= now()
+        ORDER BY command_at LIMIT 32`, pair.ApplicationID, pair.ShopID)
 	if err != nil {
 		return nil, err
 	}
@@ -244,16 +326,18 @@ func (r *Repository) dueCommands(ctx context.Context) ([]uuid.UUID, error) {
 
 // GetUnprocessedOutboxRecords retrieves unprocessed outbox records
 func (r *Repository) GetUnprocessedOutboxRecords(ctx context.Context, limit int) ([]OutboxRecord, error) {
+	pair := scope.FromContext(ctx)
 	rows, err := r.pool.Query(ctx,
 		`SELECT id, event_id, aggregate, event_type, payload, created_at, processed_at
          FROM outbox o
-         WHERE processed_at IS NULL AND NOT EXISTS (
+         WHERE o.application_id=$2 AND o.shop_id=$3 AND processed_at IS NULL AND NOT EXISTS (
              SELECT FROM outbox p WHERE p.processed_at IS NULL AND p.id < o.id
+             AND p.application_id=o.application_id AND p.shop_id=o.shop_id
              AND p.payload->>'order_id' = o.payload->>'order_id'
          )
          ORDER BY id ASC
 		 LIMIT $1`,
-		limit,
+		limit, pair.ApplicationID, pair.ShopID,
 	)
 	if err != nil {
 		return nil, err
@@ -277,9 +361,10 @@ func (r *Repository) GetUnprocessedOutboxRecords(ctx context.Context, limit int)
 
 // MarkOutboxRecordProcessed marks an outbox record as processed
 func (r *Repository) MarkOutboxRecordProcessed(ctx context.Context, id int64) error {
+	pair := scope.FromContext(ctx)
 	_, err := r.pool.Exec(ctx,
-		`UPDATE outbox SET processed_at = NOW() WHERE id = $1`,
-		id,
+		`UPDATE outbox SET processed_at = NOW() WHERE id = $1 AND application_id=$2 AND shop_id=$3`,
+		id, pair.ApplicationID, pair.ShopID,
 	)
 	return err
 }

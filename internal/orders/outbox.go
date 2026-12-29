@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common/kafka"
+	"shop-platform/internal/common/scope"
 )
 
 // Producer interface for publishing events
@@ -63,8 +64,10 @@ func (w *OutboxWorker) Start(ctx context.Context) {
 			w.logger.Info("outbox worker stopped")
 			return
 		case <-ticker.C:
-			if err := w.processBatch(ctx); err != nil {
-				w.logger.Error("failed to process outbox batch", zap.Error(err))
+			for _, pair := range w.repo.pairs {
+				if err := w.processBatch(scope.WithContext(ctx, pair)); err != nil {
+					w.logger.Error("failed to process outbox batch", zap.Error(err))
+				}
 			}
 		}
 	}

@@ -2,14 +2,18 @@ package gateway
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
+
+	"shop-platform/internal/common/scope"
 )
 
 type Config struct {
 	Port               string
 	JWTSecret          string
 	OrdersServiceToken string
+	OrdersAccess       *scope.Policy
 	LogLevel           string
 	RateLimitRPS       int
 	RateLimitBurst     int
@@ -58,13 +62,29 @@ func LoadConfig() *Config {
 	}
 
 	ordersToken := strings.TrimSpace(os.Getenv("ORDERS_SERVICE_TOKEN"))
+	ordersURL := getEnvOrDefault("ORDERS_SERVICE_URL", defaultOrdersEndpoint)
+	access, err := scope.Load(os.Getenv("GATEWAY_ORDERS_ACCESS_FILE"))
+	if err != nil {
+		panic(err)
+	}
+	if access != nil {
+		if err := access.RequireUsers(); err != nil {
+			panic(err)
+		}
+		ordersToken = ""
+		endpoint, err := url.Parse(ordersURL)
+		if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.RawQuery != "" ||
+			endpoint.Fragment != "" || (endpoint.Scheme != "https" && (endpoint.Scheme != "http" || env == "production")) {
+			panic("invalid scoped ORDERS_SERVICE_URL, production requires HTTPS")
+		}
+	}
 
 	// Validate secrets in production
 	if env == "production" {
 		if strings.TrimSpace(jwtSecret) == "" || jwtSecret == defaultJWTSecret {
 			panic("JWT_SECRET must be set to a secure value in production")
 		}
-		if ordersToken == "" {
+		if ordersToken == "" && access == nil {
 			panic("ORDERS_SERVICE_TOKEN must be set in production")
 		}
 	}
@@ -92,6 +112,7 @@ func LoadConfig() *Config {
 		Port:               port,
 		JWTSecret:          jwtSecret,
 		OrdersServiceToken: ordersToken,
+		OrdersAccess:       access,
 		LogLevel:           logLevel,
 		RateLimitRPS:       rateLimitRPS,
 		RateLimitBurst:     rateLimitBurst,
@@ -99,7 +120,7 @@ func LoadConfig() *Config {
 			Auth:          getEnvOrDefault("AUTH_SERVICE_URL", defaultAuthEndpoint),
 			Catalog:       getEnvOrDefault("CATALOG_SERVICE_URL", defaultCatalogEndpoint),
 			Inventory:     getEnvOrDefault("INVENTORY_SERVICE_URL", defaultInventoryEndpoint),
-			Orders:        getEnvOrDefault("ORDERS_SERVICE_URL", defaultOrdersEndpoint),
+			Orders:        ordersURL,
 			Payments:      getEnvOrDefault("PAYMENTS_SERVICE_URL", defaultPaymentsEndpoint),
 			Notifications: getEnvOrDefault("NOTIFICATION_SERVICE_URL", defaultNotificationsEndpoint),
 			Reporting:     getEnvOrDefault("REPORTING_SERVICE_URL", defaultReportingEndpoint),

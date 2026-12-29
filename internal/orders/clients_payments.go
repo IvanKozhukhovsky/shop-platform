@@ -16,6 +16,8 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common"
+	"shop-platform/internal/common/paymentv2"
+	"shop-platform/internal/common/scope"
 )
 
 const (
@@ -31,6 +33,7 @@ type PaymentClient interface {
 }
 
 type paymentResult struct {
+	snapshot           *paymentv2.Payment
 	PaymentID          uuid.UUID `json:"payment_id"`
 	OrderID            uuid.UUID `json:"order_id"`
 	AmountCents        int       `json:"amount_cents"`
@@ -45,6 +48,7 @@ type paymentResult struct {
 
 // HTTPPaymentClient talks only to the configured internal payments API.
 type HTTPPaymentClient struct {
+	policy     *scope.Policy
 	baseURL    *url.URL
 	httpClient *http.Client
 	logger     *zap.Logger
@@ -74,6 +78,9 @@ func (o *Order) paymentKey(op string) string {
 }
 
 func (c *HTTPPaymentClient) Execute(ctx context.Context, order *Order) (paymentResult, error) {
+	if c.policy != nil || order.Valid() {
+		return c.executeV2(ctx, order)
+	}
 	var result paymentResult
 	payload := map[string]interface{}{"payment_id": order.LatestPaymentID}
 	if order.command == authorize {

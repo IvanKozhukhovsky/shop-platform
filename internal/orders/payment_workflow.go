@@ -8,6 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 // finish and the corresponding outbox insert are committed in the same transaction.
@@ -99,6 +101,9 @@ func (o *Order) applyResponse(sent *Order, result paymentResult) error {
 		o.paymentKey(o.command) != sent.paymentKey(sent.command) {
 		return nil
 	}
+	if result.snapshot != nil {
+		return o.applySnapshot(result.snapshot.Data)
+	}
 	if result.declined {
 		if o.command == refund || o.command == void {
 			o.declineCancellation()
@@ -180,17 +185,20 @@ func (s *Service) RetryPayments(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			ids, err := s.repo.dueCommands(ctx)
-			if err != nil {
-				s.logger.Error("load payment commands", zap.Error(err))
-				continue
-			}
-			for _, id := range ids {
-				if ctx.Err() != nil {
-					return
+			for _, pair := range s.repo.pairs {
+				ctx := scope.WithContext(ctx, pair)
+				ids, err := s.repo.dueCommands(ctx)
+				if err != nil {
+					s.logger.Error("load payment commands", zap.Error(err))
+					continue
 				}
-				if err := s.dispatch(ctx, id); err != nil {
-					s.logger.Warn("retry payment command", zap.String("order_id", id.String()), zap.Error(err))
+				for _, id := range ids {
+					if ctx.Err() != nil {
+						return
+					}
+					if err := s.dispatch(ctx, id); err != nil {
+						s.logger.Warn("retry payment command", zap.String("order_id", id.String()), zap.Error(err))
+					}
 				}
 			}
 		}

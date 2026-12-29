@@ -1,4 +1,3 @@
-// This package only checks the published v2 contract. No v2 handler is installed.
 package paymentscontract_test
 
 import (
@@ -12,6 +11,8 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
+
+	paymentscontract "shop-platform/docs/contracts/payments"
 )
 
 const (
@@ -133,6 +134,10 @@ func (c contract) check(t *testing.T, x exchange, initial object) {
 	t.Helper()
 	validate(t, c.v2, x.Event)
 	data := at(t, x.Response, "data")
+	rawData, err := json.Marshal(data)
+	if err != nil || !paymentscontract.ValidDataV2(rawData) || paymentscontract.ValidDataV2([]byte(`{}`)) {
+		t.Fatal("embedded v2 data schema disagrees with the published contract")
+	}
 	if !reflect.DeepEqual(data, x.Event["data"]) || data["payment_id"] != x.Event["aggregate_id"] {
 		t.Fatal("HTTP and Kafka disagree")
 	}

@@ -2,7 +2,25 @@
 
 Orders хранит заказы и координирует резервирование, оплату и отмену. Цены получает из Catalog. Для одного каталога действует одна валюта `ORDERS_CURRENCY`. По умолчанию это USD.
 
-## Оформление заказа
+## Доступ по приложению и магазину
+
+В режиме v2 Gateway проверяет JWT и доступ покупателя к паре приложения и магазина. Во внутреннем запросе передаёт служебный Bearer и один заголовок `X-User-ID`. Orders проверяет разрешение для указанной в пути пары и ограничивает чтение и отмену владельцем заказа. Ключ оформления уникален в пределах приложения, магазина и покупателя.
+
+| Запрос через Gateway | Необходимое право Gateway |
+| --- | --- |
+| `POST /api/v2/applications/{application_id}/shops/{shop_id}/orders` | `orders.create` |
+| `GET /api/v2/applications/{application_id}/shops/{shop_id}/orders/{id}` | `orders.read` |
+| `POST /api/v2/applications/{application_id}/shops/{shop_id}/orders/{id}/cancel` | `orders.cancel` и `orders.read` для предварительной проверки |
+
+Тело заказа совпадает с примером ниже. Идентификатор заказа передаётся в [Payments v2](../../docs/openapi/payments-v2.yaml) как `external_order_id`. Для карточного сценария используются `method_id=card`, `capture_mode=manual`, `amount_minor=total_cents`. Ответ дополнен `application_id` и `shop_id`. При `requires_action` только GET владельца получает объект `next_action` из текущего снимка Payments. В Kafka и БД Orders это действие не переносится.
+
+Настройте оба пути к файлам политик до запуска. `ORDERS_ACCESS_FILE` разрешает команды Gateway. `ORDERS_PAYMENTS_ACCESS_FILE` предоставляет Orders права `payments.create`, `payments.read`, `payments.capture`, `payments.void` и `payments.refund` для тех же пар. Секреты входящих и исходящих вызовов должны различаться. Первая запись в массиве `tokens` служит для отправки. При ротации сначала разрешите оба токена у получателя, затем переключите отправителя. После обновления всех процессов удалите старую запись. В production требуются HTTPS для Payments и клиентские сертификаты Kafka.
+
+Сервис читает `payments.events.v2.<application_id>.<shop_id>` по разрешённым парам. Публикация и приём внутренних событий магазина используют `orders.events` и `inventory.events` с идентификаторами приложения и магазина в данных. Список пар в политике должен охватывать все заказы и события этой базы. В режиме v2 прежние маршруты и подписка на `payments.events` отключены.
+
+При первом переносе остановите запись и обработчики, сверьте открытые операции и остатки, дождитесь опустошения очередей и создайте резервную копию. После миграции 004 [скрипт переноса](../../infra/preflight/adopt_orders.sql) требует указать в `psql` параметры `application_id` и `shop_id`, флаги `-X -v ON_ERROR_STOP=1 --single-transaction`. Используйте ту же пару при переносе Payments. До сверки обеих БД вызовы не возобновляйте.
+
+## Оформление заказа в v1
 
 Клиент отправляет запросы через API Gateway с `Authorization: Bearer <JWT>`. Шлюз определяет пользователя и передаёт в Orders `X-User-ID` и `X-Service-Token`. Каждый запрос к `/api/v1/orders` требует оба заголовка. Чужой заказ возвращает HTTP 404.
 
@@ -48,7 +66,7 @@ Orders хранит заказы и координирует резервиро�
 
 ## Запуск
 
-Примените миграции `infra/sql/orders`, включая `003_payment_workflow`. Настройте две обязательные переменные `ORDERS_SERVICE_TOKEN` для пары Gateway и Orders и `PAYMENTS_SERVICE_TOKEN` для пары Orders и Payments. Используйте разные секреты из защищённой конфигурации.
+Примените миграции `infra/sql/orders`, включая `004_store_scope`. Для v1 оставьте пути к файлам политик пустыми и настройте две обязательные переменные `ORDERS_SERVICE_TOKEN` для пары Gateway и Orders и `PAYMENTS_SERVICE_TOKEN` для пары Orders и Payments. Используйте разные секреты из защищённой конфигурации.
 
 | Переменная | Значение по умолчанию |
 | --- | --- |

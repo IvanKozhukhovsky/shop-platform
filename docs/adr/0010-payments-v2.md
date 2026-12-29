@@ -1,6 +1,6 @@
 # ADR 0010. Платёжная попытка для внешнего приложения и магазина
 
-**Статус** — проект контракта по [#10](https://github.com/IvanKozhukhovsky/shop-platform/issues/10). Реализация API и изоляции относится к [#11](https://github.com/IvanKozhukhovsky/shop-platform/issues/11). Сейчас работает [v1](../../cmd/payments-service/README.md) с одним магазином на развёртывание. Версия API определяется путём `/api/v2`, версия сообщения — полем `schema_version`.
+**Статус** — принят в [#10](https://github.com/IvanKozhukhovsky/shop-platform/issues/10). Карточный сценарий v2 включается через [политику доступа](../PAYMENTS_V2.md) по [#11](https://github.com/IvanKozhukhovsky/shop-platform/issues/11). Без неё действует [v1](../../cmd/payments-service/README.md) с одним магазином на развёртывание. Версия API определяется путём `/api/v2`, версия сообщения — полем `schema_version`.
 
 ## Зачем менять границу
 

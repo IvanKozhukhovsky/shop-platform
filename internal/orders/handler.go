@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common"
+	"shop-platform/internal/common/scope"
 )
 
 // Handler handles HTTP requests for orders
@@ -43,6 +44,30 @@ func (h *Handler) RegisterRoutes(r chi.Router, token string) {
 	})
 }
 
+// RegisterScopedRoutes requires a service grant for the exact application,
+// shop and operation. The gateway is the only caller allowed to assert the buyer.
+func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
+	guarded := func(permission string, next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			pair, err := scope.Parse(r)
+			if err != nil {
+				h.respondError(w, http.StatusBadRequest, "invalid order scope")
+				return
+			}
+			if code := policy.Check(r, pair, permission); code != 0 {
+				h.respondError(w, code, "order access denied")
+				return
+			}
+			h.withOwner(w, r.WithContext(scope.WithContext(r.Context(), pair)), next)
+		}
+	}
+	const base = scope.Prefix + "/orders"
+	r.Post(base, guarded("orders.create", h.CreateOrder))
+	r.Get(base+"/{id}", guarded("orders.read", h.GetOrder))
+	r.Post(base+"/{id}/cancel", guarded("orders.cancel", h.CancelOrder))
+}
+
 type ownerKey struct{}
 
 // Only the authenticated gateway can assert user identity.
@@ -55,14 +80,18 @@ func (h *Handler) authenticate(token string) func(http.Handler) http.Handler {
 				h.respondError(w, http.StatusUnauthorized, "gateway authentication required")
 				return
 			}
-			id, err := uuid.Parse(r.Header.Get("X-User-ID"))
-			if len(r.Header.Values("X-User-ID")) != 1 || err != nil || id == uuid.Nil {
-				h.respondError(w, http.StatusUnauthorized, "valid user identity required")
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ownerKey{}, id)))
+			h.withOwner(w, r, next)
 		})
 	}
+}
+
+func (h *Handler) withOwner(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	id, err := uuid.Parse(r.Header.Get("X-User-ID"))
+	if len(r.Header.Values("X-User-ID")) != 1 || err != nil || id == uuid.Nil {
+		h.respondError(w, http.StatusUnauthorized, "valid user identity required")
+		return
+	}
+	next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ownerKey{}, id)))
 }
 
 func owner(r *http.Request) uuid.UUID {
@@ -129,6 +158,10 @@ func (h *Handler) GetOrder(w http.ResponseWriter, r *http.Request) {
 
 	order, err := h.service.GetOrder(r.Context(), orderID, owner(r))
 	if err != nil {
+		if errors.Is(err, ErrPaymentUnavailable) {
+			h.respondError(w, http.StatusServiceUnavailable, "payment action unavailable")
+			return
+		}
 		if err == ErrOrderNotFound {
 			h.respondError(w, http.StatusNotFound, "order not found")
 			return
