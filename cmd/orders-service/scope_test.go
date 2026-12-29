@@ -22,6 +22,8 @@ func TestScopedConfig(t *testing.T) {
 	t.Setenv("KAFKA_TOPIC", "orders.events")
 	t.Setenv("ORDERS_ACCESS_FILE", write("gateway", `"orders.create","orders.cancel","orders.read"`))
 	t.Setenv("ORDERS_PAYMENTS_ACCESS_FILE", "")
+	t.Setenv("ORDERS_CATALOG_ACCESS_FILE", write("catalog", `"catalog.read"`))
+	t.Setenv("CATALOG_SERVICE_URL", "http://catalog")
 	t.Setenv("PAYMENT_SERVICE_URL", "http://payments")
 	// Old credentials must not be used as a fallback for a missing grant.
 	t.Setenv("ORDERS_SERVICE_TOKEN", "legacy")
@@ -34,6 +36,15 @@ func TestScopedConfig(t *testing.T) {
 		t.Fatal("accepted incomplete payments permissions")
 	}
 	t.Setenv("ORDERS_PAYMENTS_ACCESS_FILE", write("payments", `"payments.create","payments.read","payments.capture","payments.refund","payments.void"`))
+	t.Setenv("ORDERS_CATALOG_ACCESS_FILE", "")
+	if loadConfig().validate() == nil {
+		t.Fatal("missing scoped catalog policy")
+	}
+	t.Setenv("ORDERS_CATALOG_ACCESS_FILE", write("write", `"catalog.write"`))
+	if loadConfig().validate() == nil {
+		t.Fatal("missing catalog.read permissions")
+	}
+	t.Setenv("ORDERS_CATALOG_ACCESS_FILE", write("catalog", `"catalog.read"`))
 	cfg := loadConfig()
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)

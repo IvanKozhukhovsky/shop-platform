@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -18,12 +19,14 @@ type transportFunc func(r *http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+var testMetrics = sync.OnceValue(NewMetrics)
+
 func TestRecipientRetryAndDeadLetter(t *testing.T) {
 	ctx := t.Context()
 	pool := testutil.Postgres(t, "notifications")
 	repo := NewRepository(pool, zap.NewNop())
 	urls := []string{"https://webhook.test/ok", "https://webhook.test/down", "https://webhook.test/ok", "https://webhook.test/retry"}
-	svc := NewService(repo, zap.NewNop(), NewMetrics(), urls)
+	svc := NewService(repo, zap.NewNop(), testMetrics(), urls)
 	calls, ids := map[string]int{}, map[string]string{}
 	orderID, eventID := uuid.New(), uuid.NewString()
 	svc.httpClient.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {

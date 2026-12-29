@@ -182,6 +182,14 @@ func newRouter(cfg *gateway.Config, log *zap.Logger, serviceName string) http.Ha
 	r.Group(func(r chi.Router) {
 		r.Use(jwtValidator.Middleware())
 
+		// In v2 only explicitly granted resources are reachable. In particular
+		// do not mount the v1 aliases or the notification test endpoint.
+		if cfg.OrdersAccess != nil {
+			gateway.RegisterScopedOrders(r, cfg, log)
+			gateway.RegisterScopedStore(r, cfg, log)
+			return
+		}
+
 		r.Route("/catalog", func(r chi.Router) {
 			r.Mount("/", catalogProxy.RoutePrefix("/catalog"))
 		})
@@ -205,16 +213,12 @@ func newRouter(cfg *gateway.Config, log *zap.Logger, serviceName string) http.Ha
 			r.Mount("/", inventoryProxy)
 		})
 
-		if cfg.OrdersAccess != nil {
-			gateway.RegisterScopedOrders(r, cfg, log)
-		} else {
-			r.Route("/orders", func(r chi.Router) {
-				r.Mount("/", ordersProxy.RoutePrefix("/orders"))
-			})
-			r.Route("/api/v1/orders", func(r chi.Router) {
-				r.Mount("/", ordersProxy)
-			})
-		}
+		r.Route("/orders", func(r chi.Router) {
+			r.Mount("/", ordersProxy.RoutePrefix("/orders"))
+		})
+		r.Route("/api/v1/orders", func(r chi.Router) {
+			r.Mount("/", ordersProxy)
+		})
 
 		r.Route("/notifications", func(r chi.Router) {
 			r.Mount("/", notificationsProxy.RoutePrefix("/notifications"))

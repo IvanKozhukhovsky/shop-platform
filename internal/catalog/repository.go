@@ -3,7 +3,6 @@ package catalog
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,6 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 var (
@@ -29,10 +30,6 @@ type CatalogRepository interface {
 	ListProducts(ctx context.Context, params ListProductsParams) ([]Product, int, error)
 	UpdateProduct(ctx context.Context, id uuid.UUID, req *UpdateProductRequest) (*Product, error)
 	DeleteProduct(ctx context.Context, id uuid.UUID) error
-
-	SaveOutboxEvent(ctx context.Context, aggregateID uuid.UUID, eventType string, payload interface{}) error
-	GetPendingOutboxEvents(ctx context.Context, limit int) ([]OutboxRecord, error)
-	MarkOutboxEventProcessed(ctx context.Context, id int64) error
 }
 
 // Repository — конкретная реализация на pgx.
@@ -48,59 +45,95 @@ func NewRepository(db *pgxpool.Pool, logger *zap.Logger) *Repository {
 	return &Repository{db: db, logger: logger}
 }
 
-// CreateProduct creates a new product
+const productColumns = `id, sku, name, price_cents, enabled, created_at, updated_at, application_id, shop_id, currency`
+
+func scanProduct(row pgx.Row) (*Product, error) {
+	var p Product
+	err := row.Scan(&p.ID, &p.SKU, &p.Name, &p.PriceCents, &p.Enabled, &p.CreatedAt, &p.UpdatedAt, &p.ApplicationID, &p.ShopID, &p.Currency)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrProductNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ValidateScopes prevents accidentally switching a v2 database back to v1 or
+// serving a legacy catalog with only partially adopted store data.
+func (r *Repository) ValidateScopes(ctx context.Context, policy *scope.Policy) error {
+	allowed := map[scope.Pair]bool{}
+	if policy == nil {
+		allowed[scope.Pair{}] = true
+	}
+	for _, p := range policy.Pairs() {
+		allowed[p] = true
+	}
+	rows, err := r.db.Query(ctx, `SELECT application_id,shop_id FROM catalog.products
+		UNION SELECT application_id,shop_id FROM catalog.outbox WHERE processed_at IS NULL`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pair scope.Pair
+		if err := rows.Scan(&pair.ApplicationID, &pair.ShopID); err != nil {
+			return err
+		}
+		if !allowed[pair] {
+			return errors.New("unmapped catalog scope, check migration and grants")
+		}
+	}
+	return rows.Err()
+}
+
+// The mutation returns the exact offer used for the outbox event, including
+// the original currency and SKU when a product is removed.
+func (r *Repository) write(ctx context.Context, eventType string, payload func(*Product) any, query string, args ...any) (*Product, error) {
+	var product *Product
+	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		product, err = scanProduct(tx.QueryRow(ctx, query, args...))
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "products_scoped_sku" {
+				return ErrProductAlreadyExists
+			}
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO catalog.outbox (aggregate_id,event_type,payload,application_id,shop_id)
+			VALUES ($1,$2,$3,$4,$5)`, product.ID, eventType, payload(product), product.ApplicationID, product.ShopID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return product, nil
+}
+
 func (r *Repository) CreateProduct(ctx context.Context, req *CreateProductRequest) (*Product, error) {
 	if req.PriceCents < 0 {
 		return nil, ErrInvalidPrice
 	}
-
-	var product Product
-	err := r.db.QueryRow(
-		ctx,
-		`INSERT INTO catalog.products (sku, name, price_cents, enabled)
-		 VALUES ($1, $2, $3, $4)
-		 RETURNING id, sku, name, price_cents, enabled, created_at, updated_at`,
-		req.SKU, req.Name, req.PriceCents, req.Enabled,
-	).Scan(&product.ID, &product.SKU, &product.Name, &product.PriceCents, &product.Enabled, &product.CreatedAt, &product.UpdatedAt)
-
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation
-			return nil, ErrProductAlreadyExists
-		}
-		return nil, fmt.Errorf("failed to create product: %w", err)
-	}
-
-	return &product, nil
+	pair := scope.FromContext(ctx)
+	return r.write(ctx, "product.created", func(p *Product) any {
+		return ProductCreatedEventData{Pair: p.Pair, Currency: p.Currency, ProductID: p.ID, SKU: p.SKU, Name: p.Name, PriceCents: p.PriceCents, Enabled: p.Enabled, CreatedAt: p.CreatedAt}
+	}, `INSERT INTO catalog.products(sku,name,price_cents,enabled,application_id,shop_id,currency)
+		VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING `+productColumns, req.SKU, req.Name, req.PriceCents, req.Enabled, pair.ApplicationID, pair.ShopID, req.Currency)
 }
 
-// GetProductByID retrieves a product by ID
 func (r *Repository) GetProductByID(ctx context.Context, id uuid.UUID) (*Product, error) {
-	var product Product
-	err := r.db.QueryRow(
-		ctx,
-		`SELECT id, sku, name, price_cents, enabled, created_at, updated_at
-		 FROM catalog.products
-		 WHERE id = $1`,
-		id,
-	).Scan(&product.ID, &product.SKU, &product.Name, &product.PriceCents, &product.Enabled, &product.CreatedAt, &product.UpdatedAt)
-
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrProductNotFound
-		}
-		return nil, fmt.Errorf("failed to get product: %w", err)
-	}
-
-	return &product, nil
+	pair := scope.FromContext(ctx)
+	return scanProduct(r.db.QueryRow(ctx, `SELECT `+productColumns+` FROM catalog.products WHERE id=$1 AND application_id=$2 AND shop_id=$3`, id, pair.ApplicationID, pair.ShopID))
 }
 
 // ListProducts retrieves a paginated list of products with filters
 func (r *Repository) ListProducts(ctx context.Context, params ListProductsParams) ([]Product, int, error) {
 	// WHERE
-	where := []string{"1=1"}
-	args := []interface{}{}
-	arg := 1
+	pair := scope.FromContext(ctx)
+	where := []string{"application_id=$1", "shop_id=$2"}
+	args := []interface{}{pair.ApplicationID, pair.ShopID}
+	arg := 3
 
 	if params.Enabled != nil {
 		where = append(where, fmt.Sprintf("enabled = $%d", arg))
@@ -156,7 +189,7 @@ func (r *Repository) ListProducts(ctx context.Context, params ListProductsParams
 
 	// Query
 	query := fmt.Sprintf(
-		`SELECT id, sku, name, price_cents, enabled, created_at, updated_at
+		`SELECT `+productColumns+`
 		 FROM catalog.products
 		 WHERE %s
 		 ORDER BY %s
@@ -173,108 +206,52 @@ func (r *Repository) ListProducts(ctx context.Context, params ListProductsParams
 
 	var products []Product
 	for rows.Next() {
-		var p Product
-		if err := rows.Scan(&p.ID, &p.SKU, &p.Name, &p.PriceCents, &p.Enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
-			return nil, 0, fmt.Errorf("failed to scan product: %w", err)
+		product, err := scanProduct(rows)
+		if err != nil {
+			return nil, 0, err
 		}
-		products = append(products, p)
+		products = append(products, *product)
 	}
 	return products, total, rows.Err()
 }
 
-// UpdateProduct updates a product
 func (r *Repository) UpdateProduct(ctx context.Context, id uuid.UUID, req *UpdateProductRequest) (*Product, error) {
-	updates := []string{}
-	args := []interface{}{}
-	arg := 1
-
-	if req.Name != nil {
-		updates = append(updates, fmt.Sprintf("name = $%d", arg))
-		args = append(args, *req.Name)
-		arg++
+	if req.PriceCents != nil && *req.PriceCents < 0 {
+		return nil, ErrInvalidPrice
 	}
-	if req.PriceCents != nil {
-		if *req.PriceCents < 0 {
-			return nil, ErrInvalidPrice
-		}
-		updates = append(updates, fmt.Sprintf("price_cents = $%d", arg))
-		args = append(args, *req.PriceCents)
-		arg++
-	}
-	if req.Enabled != nil {
-		updates = append(updates, fmt.Sprintf("enabled = $%d", arg))
-		args = append(args, *req.Enabled)
-		arg++
-	}
-
-	if len(updates) == 0 {
+	if req.PriceCents == nil && req.Name == nil && req.Enabled == nil {
 		return r.GetProductByID(ctx, id)
 	}
-
-	updates = append(updates, "updated_at = NOW()")
-	args = append(args, id)
-
-	query := fmt.Sprintf(
-		`UPDATE catalog.products
-		 SET %s
-		 WHERE id = $%d
-		 RETURNING id, sku, name, price_cents, enabled, created_at, updated_at`,
-		strings.Join(updates, ", "), arg,
-	)
-
-	var p Product
-	err := r.db.QueryRow(ctx, query, args...).Scan(
-		&p.ID, &p.SKU, &p.Name, &p.PriceCents, &p.Enabled, &p.CreatedAt, &p.UpdatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrProductNotFound
+	pair := scope.FromContext(ctx)
+	return r.write(ctx, "product.updated", func(p *Product) any {
+		data := ProductUpdatedEventData{Pair: p.Pair, Currency: p.Currency, ProductID: p.ID, SKU: p.SKU, PriceCents: req.PriceCents, Enabled: req.Enabled, UpdatedAt: p.UpdatedAt}
+		if req.Name != nil {
+			data.Name = *req.Name
 		}
-		return nil, fmt.Errorf("failed to update product: %w", err)
-	}
-	return &p, nil
+		return data
+	}, `UPDATE catalog.products SET name=COALESCE($4,name),price_cents=COALESCE($5,price_cents),enabled=COALESCE($6,enabled),updated_at=now()
+		WHERE id=$1 AND application_id=$2 AND shop_id=$3 RETURNING `+productColumns, id, pair.ApplicationID, pair.ShopID, req.Name, req.PriceCents, req.Enabled)
 }
 
-// DeleteProduct deletes a product
 func (r *Repository) DeleteProduct(ctx context.Context, id uuid.UUID) error {
-	res, err := r.db.Exec(ctx, `DELETE FROM catalog.products WHERE id = $1`, id)
-	if err != nil {
-		return fmt.Errorf("failed to delete product: %w", err)
-	}
-	if res.RowsAffected() == 0 {
-		return ErrProductNotFound
-	}
-	return nil
-}
-
-// SaveOutboxEvent saves an event to outbox table
-func (r *Repository) SaveOutboxEvent(ctx context.Context, aggregateID uuid.UUID, eventType string, payload interface{}) error {
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("failed to marshal payload: %w", err)
-	}
-	_, err = r.db.Exec(
-		ctx,
-		`INSERT INTO catalog.outbox (aggregate_id, event_type, payload)
-		 VALUES ($1, $2, $3::jsonb)`,
-		aggregateID, eventType, b,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to save outbox event: %w", err)
-	}
-	return nil
+	pair := scope.FromContext(ctx)
+	_, err := r.write(ctx, "product.deleted", func(p *Product) any {
+		return ProductDeletedEventData{Pair: p.Pair, Currency: p.Currency, ProductID: p.ID, SKU: p.SKU, DeletedAt: time.Now()}
+	}, `DELETE FROM catalog.products WHERE id=$1 AND application_id=$2 AND shop_id=$3 RETURNING `+productColumns, id, pair.ApplicationID, pair.ShopID)
+	return err
 }
 
 // GetPendingOutboxEvents retrieves pending outbox events
 func (r *Repository) GetPendingOutboxEvents(ctx context.Context, limit int) ([]OutboxRecord, error) {
+	pair := scope.FromContext(ctx)
 	rows, err := r.db.Query(
 		ctx,
-		`SELECT id, aggregate_id, event_type, payload, created_at, processed_at
+		`SELECT id, event_id, aggregate_id, event_type, payload, created_at, processed_at
 		 FROM catalog.outbox
-		 WHERE processed_at IS NULL
-		 ORDER BY created_at ASC
-		 LIMIT $1`,
-		limit,
+		 WHERE processed_at IS NULL AND application_id=$1 AND shop_id=$2
+		 ORDER BY id
+		 LIMIT $3`,
+		pair.ApplicationID, pair.ShopID, limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get pending outbox events: %w", err)
@@ -283,8 +260,8 @@ func (r *Repository) GetPendingOutboxEvents(ctx context.Context, limit int) ([]O
 
 	var out []OutboxRecord
 	for rows.Next() {
-		var e OutboxRecord
-		if err := rows.Scan(&e.ID, &e.AggregateID, &e.EventType, &e.Payload, &e.CreatedAt, &e.ProcessedAt); err != nil {
+		e := OutboxRecord{Pair: pair}
+		if err := rows.Scan(&e.ID, &e.EventID, &e.AggregateID, &e.EventType, &e.Payload, &e.CreatedAt, &e.ProcessedAt); err != nil {
 			return nil, fmt.Errorf("failed to scan outbox event: %w", err)
 		}
 		out = append(out, e)
@@ -294,10 +271,11 @@ func (r *Repository) GetPendingOutboxEvents(ctx context.Context, limit int) ([]O
 
 // MarkOutboxEventProcessed marks an outbox event as processed
 func (r *Repository) MarkOutboxEventProcessed(ctx context.Context, id int64) error {
+	pair := scope.FromContext(ctx)
 	_, err := r.db.Exec(
 		ctx,
-		`UPDATE catalog.outbox SET processed_at = NOW() WHERE id = $1`,
-		id,
+		`UPDATE catalog.outbox SET processed_at=now() WHERE id=$1 AND application_id=$2 AND shop_id=$3`,
+		id, pair.ApplicationID, pair.ShopID,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to mark outbox event as processed: %w", err)
@@ -307,6 +285,8 @@ func (r *Repository) MarkOutboxEventProcessed(ctx context.Context, id int64) err
 
 // OutboxRecord represents an outbox record
 type OutboxRecord struct {
+	scope.Pair
+	EventID     uuid.UUID
 	ID          int64
 	AggregateID uuid.UUID
 	EventType   string

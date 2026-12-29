@@ -56,6 +56,7 @@ type OrderItem struct {
 	ProductID  uuid.UUID
 	Qty        int
 	PriceCents int
+	Currency   string
 }
 
 // OutboxRecord represents a record in the outbox table
@@ -108,6 +109,7 @@ type OrderItemResponse struct {
 	ProductID  uuid.UUID `json:"product_id"`
 	Qty        int       `json:"qty"`
 	PriceCents int       `json:"price_cents"`
+	Currency   string    `json:"currency"`
 }
 
 // ErrorResponse represents an error response
@@ -123,6 +125,7 @@ func (o *Order) ToResponse() OrderResponse {
 			ProductID:  item.ProductID,
 			Qty:        item.Qty,
 			PriceCents: item.PriceCents,
+			Currency:   item.Currency,
 		}
 	}
 

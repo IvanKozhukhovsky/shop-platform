@@ -97,9 +97,11 @@ func main() {
 	log.Info("database connection established")
 
 	repo := orders.NewRepository(pool, log)
+	catalogClient := orders.NewHTTPCatalogClient(cfg.CatalogServiceURL, log)
 	paymentClient := orders.NewHTTPPaymentClient(cfg.PaymentServiceURL, cfg.PaymentsToken, log)
 	if cfg.OrdersAccess != nil {
 		repo = orders.NewScopedRepository(pool, log, cfg.OrdersAccess.Pairs())
+		catalogClient = orders.NewScopedCatalogClient(cfg.CatalogServiceURL, cfg.CatalogAccess, log)
 		paymentClient = orders.NewScopedPaymentClient(cfg.PaymentServiceURL, cfg.PaymentsAccess, log)
 	}
 	if err := repo.ValidateScopes(context.Background()); err != nil {
@@ -125,9 +127,6 @@ func main() {
 
 	// Initialize components
 	metrics := orders.NewMetrics()
-
-	// Initialize HTTP clients
-	catalogClient := orders.NewHTTPCatalogClient(cfg.CatalogServiceURL, log)
 
 	service := orders.NewService(repo, log, metrics, paymentClient, catalogClient, cfg.Currency)
 	handler := orders.NewHandler(service, log, metrics)
@@ -278,20 +277,20 @@ func main() {
 }
 
 type config struct {
-	OrdersAccess, PaymentsAccess *scope.Policy
-	Currency                     string
-	PaymentsToken                string
-	OrdersToken                  string
-	Port                         string
-	DBURL                        string
-	KafkaBrokers                 []string
-	KafkaGroupID                 string
-	KafkaTopic                   string
-	PaymentServiceURL            string
-	CatalogServiceURL            string
-	LogLevel                     string
-	OutboxBatchSize              int
-	OutboxInterval               time.Duration
+	OrdersAccess, PaymentsAccess, CatalogAccess *scope.Policy
+	Currency                                    string
+	PaymentsToken                               string
+	OrdersToken                                 string
+	Port                                        string
+	DBURL                                       string
+	KafkaBrokers                                []string
+	KafkaGroupID                                string
+	KafkaTopic                                  string
+	PaymentServiceURL                           string
+	CatalogServiceURL                           string
+	LogLevel                                    string
+	OutboxBatchSize                             int
+	OutboxInterval                              time.Duration
 }
 
 func (c *config) validate() error {
@@ -307,23 +306,33 @@ func (c *config) validate() error {
 	if err != nil {
 		return err
 	}
-	if c.OrdersAccess != nil || c.PaymentsAccess != nil {
-		if c.OrdersAccess == nil || c.PaymentsAccess == nil || len(c.OrdersAccess.Pairs()) != len(c.PaymentsAccess.Pairs()) {
-			return fmt.Errorf("configure matching Orders and Payments policies")
+	c.CatalogAccess, err = scope.Load(os.Getenv("ORDERS_CATALOG_ACCESS_FILE"))
+	if err != nil {
+		return err
+	}
+	if c.OrdersAccess != nil || c.PaymentsAccess != nil || c.CatalogAccess != nil {
+		if c.OrdersAccess == nil || c.PaymentsAccess == nil || c.CatalogAccess == nil ||
+			len(c.OrdersAccess.Pairs()) != len(c.PaymentsAccess.Pairs()) || len(c.OrdersAccess.Pairs()) != len(c.CatalogAccess.Pairs()) {
+			return fmt.Errorf("configure matching Orders, Catalog and Payments policies")
 		}
 		for _, pair := range c.OrdersAccess.Pairs() {
+			if _, ok := c.CatalogAccess.Token(pair, "catalog.read"); !ok {
+				return fmt.Errorf("missing grant for catalog.read")
+			}
 			for _, permission := range []string{"payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund"} {
 				if _, ok := c.PaymentsAccess.Token(pair, permission); !ok {
 					return fmt.Errorf("missing grant for %s", permission)
 				}
 			}
 		}
-		u, err := url.Parse(c.PaymentServiceURL)
-		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return fmt.Errorf("invalid Payments endpoint")
-		}
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("ENV")), "production") && u.Scheme != "https" {
-			return fmt.Errorf("payment service requires HTTPS in production")
+		for _, endpoint := range []string{c.PaymentServiceURL, c.CatalogServiceURL} {
+			u, err := url.Parse(endpoint)
+			if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+				return fmt.Errorf("invalid downstream endpoint")
+			}
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("ENV")), "production") && u.Scheme != "https" {
+				return fmt.Errorf("downstream services require HTTPS in production")
+			}
 		}
 		if c.KafkaTopic != "orders.events" {
 			return fmt.Errorf("publish v2 orders only to orders.events")

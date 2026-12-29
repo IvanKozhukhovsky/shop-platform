@@ -2,11 +2,14 @@ package inventory
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 type Handler struct {
@@ -24,9 +27,23 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Delete("/api/v1/reservations/{id}", h.ReleaseReservation)
 }
 
+func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
+	r.Post(scope.Prefix+"/stocks/adjust", scope.Guard(policy, "inventory.adjust", h.AdjustStock))
+	r.Post(scope.Prefix+"/reservations", scope.Guard(policy, "inventory.reserve", h.CreateReservation))
+	r.Delete(scope.Prefix+"/reservations/{id}", scope.Guard(policy, "inventory.reserve", h.ReleaseReservation))
+}
+
+func decodeRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if scope.FromContext(r.Context()).Valid() {
+		d.DisallowUnknownFields()
+	}
+	return d.Decode(dst) == nil && d.Decode(&struct{}{}) == io.EOF
+}
+
 func (h *Handler) AdjustStock(w http.ResponseWriter, r *http.Request) {
 	var req AdjustStockRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !decodeRequest(w, r, &req) {
 		h.respondError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
@@ -47,7 +64,7 @@ func (h *Handler) AdjustStock(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) CreateReservation(w http.ResponseWriter, r *http.Request) {
 	var req CreateReservationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !decodeRequest(w, r, &req) {
 		h.respondError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}

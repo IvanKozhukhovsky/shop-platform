@@ -4,21 +4,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-)
 
-// Product represents a product in the catalog
-type Product struct {
-	ID         uuid.UUID
-	SKU        string
-	Name       string
-	PriceCents int
-	Enabled    bool
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
-}
+	"shop-platform/internal/common/scope"
+)
 
 // CreateProductRequest represents request to create a product
 type CreateProductRequest struct {
+	Currency   string `json:"currency,omitempty"`
 	SKU        string `json:"sku"`
 	Name       string `json:"name"`
 	PriceCents int    `json:"price_cents"`
@@ -32,8 +24,10 @@ type UpdateProductRequest struct {
 	Enabled    *bool   `json:"enabled,omitempty"`
 }
 
-// ProductResponse represents product in API response
-type ProductResponse struct {
+// Product identifies a single offer in its issuing application and shop.
+type Product struct {
+	scope.Pair
+	Currency   string    `json:"currency,omitempty"`
 	ID         uuid.UUID `json:"id"`
 	SKU        string    `json:"sku"`
 	Name       string    `json:"name"`
@@ -42,6 +36,8 @@ type ProductResponse struct {
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
+
+type ProductResponse = Product
 
 // ListProductsResponse represents paginated list of products
 type ListProductsResponse struct {
@@ -68,6 +64,8 @@ type ErrorResponse struct {
 
 // Event data structures for product events
 type ProductCreatedEventData struct {
+	scope.Pair
+	Currency   string    `json:"currency,omitempty"`
 	ProductID  uuid.UUID `json:"product_id"`
 	SKU        string    `json:"sku"`
 	Name       string    `json:"name"`
@@ -77,6 +75,8 @@ type ProductCreatedEventData struct {
 }
 
 type ProductUpdatedEventData struct {
+	scope.Pair
+	Currency   string    `json:"currency,omitempty"`
 	ProductID  uuid.UUID `json:"product_id"`
 	SKU        string    `json:"sku"`
 	Name       string    `json:"name,omitempty"`
@@ -86,6 +86,8 @@ type ProductUpdatedEventData struct {
 }
 
 type ProductDeletedEventData struct {
+	scope.Pair
+	Currency  string    `json:"currency,omitempty"`
 	ProductID uuid.UUID `json:"product_id"`
 	SKU       string    `json:"sku"`
 	DeletedAt time.Time `json:"deleted_at"`

@@ -26,6 +26,7 @@ var (
 	ErrCancellationDeclined = errors.New("cancellation declined")
 	ErrCancellationPending  = errors.New("cancellation pending")
 	ErrPaymentUnavailable   = errors.New("payment operation not yet resolved")
+	currencyCode            = regexp.MustCompile(`^[A-Z]{3}$`)
 	methodToken             = regexp.MustCompile(`^pm_[A-Za-z0-9_]{1,250}$`)
 )
 
@@ -71,13 +72,29 @@ func checkoutFingerprint(req CreateOrderRequest) (checkout, error) {
 	return checkout{keyHash: idempotency.HashKey(req.IdempotencyKey), requestHash: idempotency.HashKey(string(body))}, nil
 }
 
+// A scoped checkout must always read a store offer, never a global price.
+func (s *Service) offer(ctx context.Context, productID uuid.UUID) (int, string, error) {
+	if scope.FromContext(ctx) == (scope.Pair{}) {
+		price, err := s.catalogClient.GetProductPrice(ctx, productID)
+		return price, s.currency, err
+	}
+	client, ok := s.catalogClient.(interface {
+		GetOffer(context.Context, uuid.UUID) (int, string, error)
+	})
+	if !ok {
+		return 0, "", errors.New("scoped catalog is unavailable")
+	}
+	return client.GetOffer(ctx, productID)
+}
+
 func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *CreateOrderRequest) (*Order, error) {
 	if userID == uuid.Nil {
 		return nil, ErrInvalidOrder
 	}
 	normalized := *req
 	normalized.Currency = strings.ToUpper(req.Currency)
-	if normalized.Currency == "" {
+	pair := scope.FromContext(ctx)
+	if normalized.Currency == "" && !pair.Valid() {
 		normalized.Currency = s.currency
 	}
 	fingerprint, err := checkoutFingerprint(normalized)
@@ -86,18 +103,27 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 	}
 	if fingerprint.keyHash != "" {
 		existing, err := s.repo.checkoutOrder(ctx, userID, fingerprint)
+		if errors.Is(err, ErrCheckoutConflict) && pair.Valid() && normalized.Currency == "" {
+			// Before store offers, an omitted currency was hashed as ORDERS_CURRENCY.
+			// Retry only that existing key, never insert using the legacy fingerprint.
+			normalized.Currency = s.currency
+			legacy, err := checkoutFingerprint(normalized)
+			if err != nil {
+				return nil, err
+			}
+			return s.repo.checkoutOrder(ctx, userID, legacy)
+		}
 		if !errors.Is(err, ErrOrderNotFound) {
 			return existing, err
 		}
 	}
-	// Catalog has a single price per product. A caller cannot relabel that price in a cheaper currency.
-	if len(req.Items) == 0 || normalized.Currency != s.currency ||
+	if len(req.Items) == 0 || (!pair.Valid() && normalized.Currency != s.currency) ||
 		(req.PaymentMethod != "" && !methodToken.MatchString(req.PaymentMethod)) {
 		return nil, ErrInvalidOrder
 	}
 	now := time.Now()
 	order := &Order{
-		Pair: scope.FromContext(ctx), ID: uuid.New(), UserID: userID, Currency: s.currency, CreatedAt: now, UpdatedAt: now,
+		Pair: pair, ID: uuid.New(), UserID: userID, Currency: normalized.Currency, CreatedAt: now, UpdatedAt: now,
 		orderState: orderState{Status: OrderStatusPending, paymentMethod: req.PaymentMethod},
 	}
 	seen := make(map[uuid.UUID]bool, len(req.Items))
@@ -106,16 +132,19 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 			return nil, ErrInvalidOrder
 		}
 		seen[item.ProductID] = true
-		price, err := s.catalogClient.GetProductPrice(ctx, item.ProductID)
+		price, currency, err := s.offer(ctx, item.ProductID)
 		if err != nil {
 			return nil, fmt.Errorf("get product price: %w", err)
 		}
-		if price < 0 || price > (math.MaxInt32-order.TotalCents)/item.Qty {
+		if order.Currency == "" {
+			order.Currency = currency
+		}
+		if !currencyCode.MatchString(currency) || order.Currency != currency || price < 0 || price > (math.MaxInt32-order.TotalCents)/item.Qty {
 			return nil, ErrInvalidOrder
 		}
 		order.TotalCents += price * item.Qty
 		order.Items = append(order.Items, OrderItem{
-			OrderID: order.ID, ProductID: item.ProductID, Qty: item.Qty, PriceCents: price,
+			OrderID: order.ID, ProductID: item.ProductID, Qty: item.Qty, PriceCents: price, Currency: currency,
 		})
 	}
 	if order.TotalCents == 0 {
@@ -124,6 +153,9 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 	data := map[string]interface{}{
 		"order_id": order.ID, "user_id": userID, "total_cents": order.TotalCents,
 		"currency": order.Currency, "items": req.Items,
+	}
+	if pair.Valid() {
+		data["items"] = order.ToResponse().Items
 	}
 	if err := s.repo.CreateOrderWithOutbox(ctx, order, fingerprint, data); err != nil {
 		if errors.Is(err, errCheckoutExists) {
@@ -242,8 +274,11 @@ func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
 }
 
 func (s *Service) handleInventory(ctx context.Context, event *kafka.Event) error {
+	pair, err := scope.InventoryEventPair(event.Topic, event.SchemaVersion, event.AggregateID, event.Data, s.repo.pairs)
+	if err != nil {
+		return nil
+	}
 	var data struct {
-		scope.Pair
 		OrderID      uuid.UUID          `json:"order_id"`
 		Reservations []OrderItemRequest `json:"reservations"`
 		Items        []OrderItemRequest `json:"items"`
@@ -251,13 +286,7 @@ func (s *Service) handleInventory(ctx context.Context, event *kafka.Event) error
 	if err := json.Unmarshal(event.Data, &data); err != nil {
 		return err
 	}
-	if !slices.Contains(s.repo.pairs, data.Pair) || (event.Topic != "inventory.events" && (event.Topic != "" || data.Valid())) {
-		return nil
-	}
-	ctx = scope.WithContext(ctx, data.Pair)
-	if data.OrderID == uuid.Nil || event.AggregateID != data.OrderID.String() || event.SchemaVersion != 1 {
-		return nil
-	}
+	ctx = scope.WithContext(ctx, pair)
 	items := data.Items
 	if event.EventType == "inventory.reserved" && data.Reservations != nil {
 		items = data.Reservations

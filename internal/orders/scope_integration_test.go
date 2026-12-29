@@ -183,3 +183,91 @@ func TestScopedEventReplay(t *testing.T) {
 		t.Fatal("outbox crossed shop boundary")
 	}
 }
+
+type storeCatalog struct {
+	fixedCatalog
+	eurProduct uuid.UUID
+	price      int
+}
+
+func (c *storeCatalog) GetOffer(_ context.Context, id uuid.UUID) (int, string, error) {
+	if id == c.eurProduct {
+		return c.price, "EUR", nil
+	}
+	return c.price, "USD", nil
+}
+
+func TestCheckoutOfferSnapshot(t *testing.T) {
+	pool := testutil.Postgres(t, "orders")
+	log := zap.NewNop()
+	pair := scope.Pair{ApplicationID: uuid.New(), ShopID: uuid.New()}
+	ctx := scope.WithContext(t.Context(), pair)
+	repo := NewScopedRepository(pool, log, []scope.Pair{pair})
+	catalog := &storeCatalog{eurProduct: uuid.New(), price: 251}
+	metrics := &Metrics{ordersCreatedTotal: prometheus.NewCounter(prometheus.CounterOpts{Name: "created"})}
+	svc := NewService(repo, log, metrics, nil, catalog, "USD")
+	user := uuid.New()
+	req := &CreateOrderRequest{IdempotencyKey: "same", Items: []OrderItemRequest{{ProductID: catalog.eurProduct, Qty: 2}, {ProductID: uuid.New(), Qty: 1}}}
+	if _, err := svc.CreateOrder(ctx, user, req); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatal("mixed currency checkout", err)
+	}
+	req.Items = req.Items[:1]
+	req.Currency = "USD"
+	if _, err := svc.CreateOrder(ctx, user, req); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatal("relabeled offer currency", err)
+	}
+	if events, err := repo.GetUnprocessedOutboxRecords(ctx, 10); err != nil || len(events) != 0 {
+		t.Fatal("invalid basket reached inventory", err)
+	}
+	req.Currency = ""
+	order, err := svc.CreateOrder(ctx, user, req)
+	if err != nil || order.TotalCents != 502 || order.Currency != "EUR" {
+		t.Fatal("catalog currency or total ignored", err)
+	}
+	catalog.price = 1000
+	replayed, err := svc.CreateOrder(ctx, user, req)
+	if err != nil || replayed.ID != order.ID || replayed.TotalCents != 502 || len(replayed.Items) != 1 ||
+		replayed.Items[0].Currency != "EUR" || replayed.Items[0].PriceCents != 251 {
+		t.Fatal("replay repriced line", err)
+	}
+	events, err := repo.GetUnprocessedOutboxRecords(ctx, 10)
+	var event struct {
+		Items []OrderItemResponse `json:"items"`
+	}
+	if err != nil || len(events) != 1 || json.Unmarshal(events[0].Payload, &event) != nil || len(event.Items) != 1 || event.Items[0] != replayed.ToResponse().Items[0] {
+		t.Fatal("wrong event item snapshot", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE orders.order_items SET currency='USD' WHERE order_id=$1`, order.ID); err == nil {
+		t.Fatal("accepted foreign currency on saved order")
+	}
+	// Before this upgrade the fingerprint of an omitted currency used the
+	// global default. A retry must still find that order at its original price.
+	req.IdempotencyKey, req.Currency = "legacy", "USD"
+	req.Items[0].ProductID = uuid.New()
+	legacy, err := svc.CreateOrder(ctx, user, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Currency = ""
+	catalog.price = 10
+	retry, err := svc.CreateOrder(ctx, user, req)
+	if err != nil || retry.ID != legacy.ID || retry.TotalCents != legacy.TotalCents {
+		t.Fatal("lost idempotency for pre-offer checkouts", err)
+	}
+	req.Items[0].Qty++
+	if _, err := svc.CreateOrder(ctx, user, req); !errors.Is(err, ErrCheckoutConflict) {
+		t.Fatal("accepted a changed legacy basket", err)
+	}
+	down, err := os.ReadFile("../../infra/sql/orders/005_order_item_currency.down.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(down)); err != nil {
+		t.Fatal(err)
+	}
+	testutil.Migrate(t, pool, "orders", 4, 5)
+	items, err := repo.items(ctx, order.ID)
+	if err != nil || len(items) != 1 || items[0] != replayed.Items[0] {
+		t.Fatal("line snapshot changed in migration", err)
+	}
+}

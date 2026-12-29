@@ -3,13 +3,18 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 type Handler struct {
@@ -36,15 +41,50 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	})
 }
 
+func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
+	const base = scope.Prefix + "/products"
+	r.Get(base, scope.Guard(policy, "catalog.read", h.ListProducts))
+	r.Get(base+"/{id}", scope.Guard(policy, "catalog.read", h.GetProduct))
+	r.Post(base, scope.Guard(policy, "catalog.write", h.CreateProduct))
+	r.Put(base+"/{id}", scope.Guard(policy, "catalog.write", h.UpdateProduct))
+	r.Delete(base+"/{id}", scope.Guard(policy, "catalog.write", h.DeleteProduct))
+}
+
+var currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
+
+func decodeProduct(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if !scope.FromContext(r.Context()).Valid() {
+		return json.NewDecoder(r.Body).Decode(dst) == nil
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst) == nil && decoder.Decode(new(any)) == io.EOF
+}
+
 func (h *Handler) CreateProduct(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 
-	var req CreateProductRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var input struct {
+		CreateProductRequest
+		Price *int `json:"price_cents"`
+	}
+	if !decodeProduct(w, r, &input) {
 		h.respondError(w, http.StatusBadRequest, "Invalid request body")
 		h.recordRequest("POST", "/api/v1/products", "400")
 		return
+	}
+	req := input.CreateProductRequest
+	if scope.FromContext(ctx).Valid() {
+		if !currencyCode.MatchString(req.Currency) || input.Price == nil {
+			h.respondError(w, http.StatusBadRequest, "Currency and price are required")
+			return
+		}
+	} else {
+		req.Currency = ""
+	}
+	if input.Price != nil {
+		req.PriceCents = *input.Price
 	}
 
 	if req.SKU == "" || req.Name == "" {
@@ -53,7 +93,7 @@ func (h *Handler) CreateProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.PriceCents < 0 {
+	if req.PriceCents < 0 || req.PriceCents > math.MaxInt32 {
 		h.respondError(w, http.StatusBadRequest, "Price must be non-negative")
 		h.recordRequest("POST", "/api/v1/products", "400")
 		return
@@ -171,7 +211,7 @@ func (h *Handler) UpdateProduct(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req UpdateProductRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !decodeProduct(w, r, &req) || (req.PriceCents != nil && *req.PriceCents > math.MaxInt32) {
 		h.respondError(w, http.StatusBadRequest, "Invalid request body")
 		h.recordRequest("PUT", "/api/v1/products/{id}", "400")
 		return

@@ -24,6 +24,7 @@ import (
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/logger"
 	otelx "shop-platform/internal/common/otel"
+	"shop-platform/internal/common/scope"
 )
 
 const (
@@ -87,6 +88,20 @@ func main() {
 	}
 	log.Info("database connection established")
 
+	policy, err := scope.Load(os.Getenv("CATALOG_ACCESS_FILE"))
+	if err != nil {
+		log.Fatal("invalid catalog access policy", zap.Error(err))
+	}
+	repo := catalog.NewRepository(pool, log)
+	if err := repo.ValidateScopes(context.Background(), policy); err != nil {
+		log.Fatal("catalog scope validation failed", zap.Error(err))
+	}
+	if policy != nil {
+		if err := kafka.RequireMTLS(); err != nil {
+			log.Fatal("invalid Kafka identity", zap.Error(err))
+		}
+	}
+
 	// Initialize Kafka producer
 	kafkaProducer, err := kafka.NewProducer(cfg.KafkaBrokers, log)
 	if err != nil {
@@ -105,7 +120,6 @@ func main() {
 	ready.Store(true)
 
 	// Initialize components
-	repo := catalog.NewRepository(pool, log)
 	metrics := catalog.NewMetrics()
 	service := catalog.NewService(repo, log, metrics)
 	handler := catalog.NewHandler(service, log, metrics)
@@ -118,6 +132,7 @@ func main() {
 		log,
 		cfg.OutboxPollInterval,
 		cfg.OutboxBatchSize,
+		policy.Pairs()...,
 	)
 	outboxWorker.Start()
 	defer outboxWorker.Stop()
@@ -177,7 +192,11 @@ func main() {
 	})
 
 	// Register catalog routes
-	handler.RegisterRoutes(r)
+	if policy == nil {
+		handler.RegisterRoutes(r)
+	} else {
+		handler.RegisterScopedRoutes(r, policy)
+	}
 
 	// Start server
 	srv := &http.Server{

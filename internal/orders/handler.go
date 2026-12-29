@@ -48,19 +48,9 @@ func (h *Handler) RegisterRoutes(r chi.Router, token string) {
 // shop and operation. The gateway is the only caller allowed to assert the buyer.
 func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
 	guarded := func(permission string, next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "private, no-store")
-			pair, err := scope.Parse(r)
-			if err != nil {
-				h.respondError(w, http.StatusBadRequest, "invalid order scope")
-				return
-			}
-			if code := policy.Check(r, pair, permission); code != 0 {
-				h.respondError(w, code, "order access denied")
-				return
-			}
-			h.withOwner(w, r.WithContext(scope.WithContext(r.Context(), pair)), next)
-		}
+		return scope.Guard(policy, permission, func(w http.ResponseWriter, r *http.Request) {
+			h.withOwner(w, r, next)
+		})
 	}
 	const base = scope.Prefix + "/orders"
 	r.Post(base, guarded("orders.create", h.CreateOrder))

@@ -2,16 +2,17 @@ package catalog
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"shop-platform/internal/common/kafka"
+	"shop-platform/internal/common/scope"
 
 	"go.uber.org/zap"
 )
 
 // OutboxWorker periodically processes outbox events and publishes them to Kafka
 type OutboxWorker struct {
+	pairs         []scope.Pair
 	repo          *Repository
 	kafkaProducer *kafka.Producer
 	topic         string
@@ -30,10 +31,15 @@ func NewOutboxWorker(
 	logger *zap.Logger,
 	pollInterval time.Duration,
 	batchSize int,
+	pairs ...scope.Pair,
 ) *OutboxWorker {
 	ctx, cancel := context.WithCancel(context.Background())
+	if len(pairs) == 0 {
+		pairs = []scope.Pair{{}}
+	}
 
 	return &OutboxWorker{
+		pairs:         pairs,
 		repo:          repo,
 		kafkaProducer: kafkaProducer,
 		topic:         topic,
@@ -83,7 +89,16 @@ func (w *OutboxWorker) run() {
 
 // processEvents processes a batch of pending outbox events
 func (w *OutboxWorker) processEvents() {
-	ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
+	for _, pair := range w.pairs {
+		if w.ctx.Err() != nil {
+			return
+		}
+		w.processScope(pair)
+	}
+}
+
+func (w *OutboxWorker) processScope(pair scope.Pair) {
+	ctx, cancel := context.WithTimeout(scope.WithContext(w.ctx, pair), 30*time.Second)
 	defer cancel()
 
 	events, err := w.repo.GetPendingOutboxEvents(ctx, w.batchSize)
@@ -121,41 +136,14 @@ func (w *OutboxWorker) processEvents() {
 	}
 }
 
-// publishEvent publishes a single event to Kafka
+// Preserve the event ID and timestamp on retries.
 func (w *OutboxWorker) publishEvent(ctx context.Context, event OutboxRecord) error {
-	// Parse payload to extract trace_id if available
-	var payloadMap map[string]interface{}
-	if err := json.Unmarshal(event.Payload, &payloadMap); err != nil {
-		w.logger.Warn("failed to unmarshal payload for trace_id extraction", zap.Error(err))
+	topic := w.topic
+	if event.Valid() {
+		topic = event.Topic("catalog.events")
 	}
-
-	traceID := ""
-	if traceIDVal, ok := payloadMap["trace_id"].(string); ok {
-		traceID = traceIDVal
-	}
-
-	// Use aggregate_id (product_id) as the Kafka key
-	aggregateID := event.AggregateID.String()
-
-	// Publish to Kafka
-	err := w.kafkaProducer.Publish(
-		ctx,
-		w.topic,
-		aggregateID,
-		event.EventType,
-		json.RawMessage(event.Payload),
-		traceID,
-	)
-
-	if err != nil {
-		return err
-	}
-
-	w.logger.Debug("published outbox event",
-		zap.Int64("outbox_id", event.ID),
-		zap.String("event_type", event.EventType),
-		zap.String("aggregate_id", aggregateID),
-	)
-
-	return nil
+	return w.kafkaProducer.PublishEvent(ctx, topic, &kafka.Event{
+		EventID: event.EventID.String(), EventType: event.EventType, AggregateID: event.AggregateID.String(),
+		Data: event.Payload, OccurredAt: event.CreatedAt, SchemaVersion: 1,
+	})
 }

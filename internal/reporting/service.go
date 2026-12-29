@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common/kafka"
+	"shop-platform/internal/common/scope"
 )
 
 var (
@@ -72,7 +73,7 @@ func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
 	case "order.cancelled":
 		status = "cancelled"
 	default:
-		eventsProcessed.WithLabelValues(event.EventType, "unhandled").Inc()
+		eventsProcessed.WithLabelValues("other", "unhandled").Inc()
 		return nil
 	}
 
@@ -84,14 +85,23 @@ func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
 		return fmt.Errorf("invalid order event metadata")
 	}
 	data.Currency = strings.ToUpper(data.Currency)
-	if data.Currency == "" {
-		data.Currency = "USD" // legacy order events
-	}
-	if !currencyCode.MatchString(data.Currency) || data.TotalCents != nil && *data.TotalCents < 0 {
+	if data.Currency != "" && !currencyCode.MatchString(data.Currency) || data.TotalCents != nil && *data.TotalCents < 0 {
 		return fmt.Errorf("invalid order amount or currency")
 	}
+	pair, err := scope.OrderEventPair(event.Topic, event.SchemaVersion, event.AggregateID, event.Data, s.repo.pairs)
+	if err != nil {
+		return err
+	}
+	if pair.Valid() {
+		id, err := uuid.Parse(event.EventID)
+		if err != nil || id == uuid.Nil || id.String() != event.EventID || data.Currency == "" || data.TotalCents == nil || *data.TotalCents == 0 {
+			return fmt.Errorf("invalid scoped order snapshot")
+		}
+	} else if data.Currency == "" {
+		data.Currency = "USD" // legacy order events
+	}
 
-	changed, salesChanged, err := s.repo.applyOrderEvent(ctx, event, status, data)
+	changed, salesChanged, err := s.repo.applyOrderEvent(scope.WithContext(ctx, pair), event, status, data)
 	if err != nil {
 		s.logger.Error("failed to apply order event", zap.Error(err), zap.String("event_id", event.EventID))
 		eventsProcessedErrors.WithLabelValues(event.EventType, "process").Inc()

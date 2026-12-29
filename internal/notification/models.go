@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"shop-platform/internal/common/scope"
 )
 
 // DeliveryType тип доставки уведомления
@@ -26,6 +28,7 @@ const (
 
 // Delivery представляет запись о доставке уведомления
 type Delivery struct {
+	scope.Pair
 	claimID     uuid.UUID
 	ID          uuid.UUID              `json:"id"`
 	Type        DeliveryType           `json:"type"`
@@ -44,6 +47,7 @@ type Delivery struct {
 
 // DeadLetterQueue запись в dead-letter queue
 type DeadLetterQueue struct {
+	scope.Pair
 	ID              uuid.UUID              `json:"id"`
 	DeliveryID      uuid.UUID              `json:"delivery_id"`
 	OriginalPayload map[string]interface{} `json:"original_payload"`

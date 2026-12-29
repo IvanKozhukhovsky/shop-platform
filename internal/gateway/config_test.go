@@ -28,7 +28,7 @@ func TestProductionScopedOrdersConfig(t *testing.T) {
 		"permissions":["orders.read"],
 		"tokens":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 	}]`
-	t.Setenv("ENV", "production")
+	t.Setenv("ENV", " Production ")
 	t.Setenv("JWT_SECRET", "test")
 	t.Setenv("ORDERS_SERVICE_TOKEN", "legacy")
 	file := filepath.Join(t.TempDir(), "grants.json")

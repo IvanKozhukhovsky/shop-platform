@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -15,7 +14,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -25,6 +23,7 @@ import (
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/logger"
 	otelx "shop-platform/internal/common/otel"
+	"shop-platform/internal/common/scope"
 	"shop-platform/internal/inventory"
 )
 
@@ -88,7 +87,20 @@ func main() {
 	log.Info("database connection established")
 
 	// Initialize components
+	policy, err := scope.Load(os.Getenv("INVENTORY_ACCESS_FILE"))
+	if err != nil {
+		log.Fatal("invalid inventory access policy", zap.Error(err))
+	}
 	repo := inventory.NewRepository(pool, log)
+	if policy != nil {
+		if err := kafka.RequireMTLS(); err != nil {
+			log.Fatal("invalid kafka configuration", zap.Error(err))
+		}
+		repo = inventory.NewScopedRepository(pool, log, policy.Pairs())
+	}
+	if err := repo.ValidateScopes(context.Background()); err != nil {
+		log.Fatal("invalid inventory database scopes", zap.Error(err))
+	}
 	metrics := inventory.NewMetrics()
 
 	// Kafka producer
@@ -133,46 +145,7 @@ func main() {
 
 	topics := []string{"orders.events"}
 
-	eventHandler := func(ctx context.Context, event *kafka.Event) error {
-		traceID := event.TraceID
-		if traceID == "" {
-			traceID = event.EventID
-		}
-
-		switch event.EventType {
-		case "order.created":
-			var eventData inventory.OrderCreatedEventData
-			if err := json.Unmarshal(event.Data, &eventData); err != nil {
-				log.Error("failed to unmarshal order.created event data", zap.Error(err))
-				return err
-			}
-			return service.HandleOrderCreated(ctx, &eventData, traceID)
-		case "order.failed", "order.cancelled":
-			orderIDStr := event.AggregateID
-			if orderIDStr == "" {
-				var data struct {
-					OrderID string `json:"order_id"`
-				}
-				if err := json.Unmarshal(event.Data, &data); err == nil && data.OrderID != "" {
-					orderIDStr = data.OrderID
-				}
-			}
-			if orderIDStr == "" {
-				log.Warn("order.failed/order.cancelled without order_id", zap.String("event_id", event.EventID))
-				return nil
-			}
-			orderID, err := uuid.Parse(orderIDStr)
-			if err != nil {
-				log.Warn("invalid order_id in terminal event", zap.String("order_id", orderIDStr), zap.Error(err))
-				return nil
-			}
-			return service.HandleOrderTerminal(ctx, orderID, event.EventType, traceID)
-		default:
-			return nil
-		}
-	}
-
-	kafkaHandler := kafka.NewConsumerGroupHandler(eventHandler, log)
+	kafkaHandler := kafka.NewConsumerGroupHandler(service.HandleOrderEvent, log)
 	if err := consumer.Consume(ctx, topics, kafkaHandler); err != nil {
 		log.Fatal("failed to start consumer", zap.Error(err))
 	}
@@ -234,7 +207,11 @@ func main() {
 	})
 
 	// Register inventory routes
-	handler.RegisterRoutes(r)
+	if policy != nil {
+		handler.RegisterScopedRoutes(r, policy)
+	} else {
+		handler.RegisterRoutes(r)
+	}
 
 	// Start server
 	srv := &http.Server{

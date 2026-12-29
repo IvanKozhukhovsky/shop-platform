@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/kafka"
+	"shop-platform/internal/common/scope"
 )
 
 const (
@@ -24,6 +28,8 @@ type Service struct {
 	metrics     *Metrics
 	httpClient  *http.Client
 	webhookURLs []string // Список URL для отправки webhook'ов
+	pairs       []scope.Pair
+	recipients  *Recipients
 }
 
 func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, webhookURLs []string) *Service {
@@ -33,16 +39,65 @@ func NewService(repo *Repository, logger *zap.Logger, metrics *Metrics, webhookU
 		metrics:     metrics,
 		httpClient:  &http.Client{Timeout: 10 * time.Second},
 		webhookURLs: webhookURLs,
+		pairs:       []scope.Pair{{}},
 	}
+}
+
+func NewScopedService(repo *Repository, logger *zap.Logger, metrics *Metrics, recipients *Recipients) *Service {
+	s := NewService(repo, logger, metrics, nil)
+	s.pairs = recipients.pairs
+	s.recipients = recipients
+	// Redirects must never forward a store's payload to another recipient.
+	s.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return s
+}
+
+func (s *Service) HandleEvent(ctx context.Context, event *kafka.Event) error {
+	switch event.EventType {
+	case "order.created", "order.confirmed", "order.failed", "order.cancelled":
+	default:
+		return nil
+	}
+	pair, err := scope.OrderEventPair(event.Topic, event.SchemaVersion, event.AggregateID, event.Data, s.pairs)
+	if err != nil {
+		return err
+	}
+	orderID, err := uuid.Parse(event.AggregateID)
+	if err != nil || event.EventID == "" || event.OccurredAt.IsZero() {
+		return errors.New("invalid notification event metadata")
+	}
+	if s.recipients != nil {
+		id, err := uuid.Parse(event.EventID)
+		if err != nil || id == uuid.Nil || id.String() != event.EventID {
+			return errors.New("invalid notification event identifier")
+		}
+		if event.EventType != "order.created" {
+			s.metrics.RecordNotification(event.EventType)
+		}
+		return s.repo.enqueueScoped(ctx, pair, event.EventType, id, orderID, event.Data, s.recipients.urls[pair])
+	}
+	if event.EventType == "order.created" {
+		return nil
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(event.Data, &payload); err != nil {
+		return err
+	}
+	s.metrics.RecordNotification(event.EventType)
+	return s.repo.enqueue(ctx, event.EventType, event.EventID, orderID, payload, s.webhookURLs)
 }
 
 // ProcessOrderEvent acknowledges Kafka only after every recipient is durably queued.
 func (s *Service) ProcessOrderEvent(ctx context.Context, eventType, eventID string, aggregateID uuid.UUID, payload map[string]interface{}) error {
-	if eventID == "" || aggregateID == uuid.Nil {
-		return errors.New("notification requires event_id and aggregate_id")
+	if s.recipients != nil {
+		return errors.New("scoped notifications require a broker event")
 	}
-	s.metrics.RecordNotification(eventType)
-	return s.repo.enqueue(ctx, eventType, eventID, aggregateID, payload, s.webhookURLs)
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return s.HandleEvent(ctx, &kafka.Event{SchemaVersion: 1, EventType: eventType, EventID: eventID,
+		AggregateID: aggregateID.String(), OccurredAt: time.Now(), Data: data})
 }
 
 // logNotification логирует уведомление
@@ -98,18 +153,22 @@ func (s *Service) sendWebhook(ctx context.Context, delivery *Delivery) error {
 		return fmt.Errorf("webhook URL is not set")
 	}
 
-	s.metrics.RecordWebhookCall()
-
 	payloadBytes, err := json.Marshal(delivery.Payload)
 	if err != nil {
 		s.metrics.RecordWebhookError()
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
+	// Rows queued before adoption can contain a scoped payload even though the
+	// database marked them legacy. Never forward those to the legacy fan-out.
+	pair, err := scope.OrderEventPair("orders.events", 1, delivery.AggregateID.String(), payloadBytes, s.pairs)
+	if err != nil || pair != delivery.Pair || (s.recipients != nil && !slices.Contains(s.recipients.urls[pair], *delivery.WebhookURL)) {
+		return errors.Join(errPermanentWebhook, errors.New("recipient no longer authorized for this order"))
+	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", *delivery.WebhookURL, bytes.NewBuffer(payloadBytes))
 	if err != nil {
 		s.metrics.RecordWebhookError()
-		return fmt.Errorf("failed to create request: %w", err)
+		return errors.New("failed to create webhook request")
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -118,10 +177,11 @@ func (s *Service) sendWebhook(ctx context.Context, delivery *Delivery) error {
 	req.Header.Set("Idempotency-Key", delivery.ID.String())
 	req.Header.Set("X-Aggregate-ID", delivery.AggregateID.String())
 
+	s.metrics.RecordWebhookCall()
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		s.metrics.RecordWebhookError()
-		return fmt.Errorf("failed to send webhook: %w", err)
+		return errors.New("webhook request failed")
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -132,7 +192,7 @@ func (s *Service) sendWebhook(ctx context.Context, delivery *Delivery) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		s.metrics.RecordWebhookError()
 		err := fmt.Errorf("webhook returned non-2xx status: %d", resp.StatusCode)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+		if resp.StatusCode >= 300 && resp.StatusCode < 500 &&
 			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests &&
 			resp.StatusCode != http.StatusTooEarly {
 			return errors.Join(errPermanentWebhook, err)
@@ -149,7 +209,7 @@ var errPermanentWebhook = errors.New("webhook rejected request")
 // Never recreate the other deliveries when retrying a single recipient.
 func (s *Service) RetryFailedDeliveries(ctx context.Context) error {
 	for range 100 {
-		delivery, err := s.repo.claim(ctx)
+		delivery, err := s.repo.claim(ctx, s.pairs...)
 		if err != nil || delivery == nil {
 			return err
 		}
@@ -222,6 +282,9 @@ func nextAttempt(retries int, err error) (DeliveryStatus, time.Duration) {
 
 // SendTestWebhook отправляет тестовый webhook (для REST API)
 func (s *Service) SendTestWebhook(ctx context.Context, url string, payload map[string]interface{}) (success bool, statusCode int, err error) {
+	if s.recipients != nil {
+		return false, 0, errors.New("test webhooks disabled for scoped notifications")
+	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return false, 0, fmt.Errorf("failed to marshal payload: %w", err)

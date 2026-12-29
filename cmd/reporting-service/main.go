@@ -23,6 +23,7 @@ import (
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/logger"
 	otelx "shop-platform/internal/common/otel"
+	"shop-platform/internal/common/scope"
 	"shop-platform/internal/reporting"
 )
 
@@ -44,6 +45,15 @@ func main() {
 	defer common.SyncZapLogger(log)
 
 	log.Info("starting reporting-service", zap.String("port", cfg.Port))
+	policy, err := scope.Load(os.Getenv("REPORTING_ACCESS_FILE"))
+	if err != nil {
+		log.Fatal("invalid reporting policy", zap.Error(err))
+	}
+	if policy != nil {
+		if err := kafka.RequireMTLS(); err != nil {
+			log.Fatal("invalid scoped Kafka configuration", zap.Error(err))
+		}
+	}
 
 	// Setup OpenTelemetry
 	otelEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -87,6 +97,12 @@ func main() {
 
 	// Initialize components
 	repo := reporting.NewRepository(pool, log)
+	if policy != nil {
+		repo = reporting.NewScopedRepository(pool, log, policy.Pairs())
+	}
+	if err := repo.ValidateScopes(context.Background()); err != nil {
+		log.Fatal("invalid reporting scopes", zap.Error(err))
+	}
 	service := reporting.NewService(repo, log)
 	handler := reporting.NewHandler(service, log)
 
@@ -167,7 +183,11 @@ func main() {
 	})
 
 	// Register reporting routes
-	handler.RegisterRoutes(r)
+	if policy != nil {
+		handler.RegisterScopedRoutes(r, policy)
+	} else {
+		handler.RegisterRoutes(r)
+	}
 
 	// Start server
 	srv := &http.Server{
