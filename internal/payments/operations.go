@@ -234,7 +234,9 @@ func pending(st PaymentStatus) bool {
 func saveStatus(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus) error {
 	_, err := tx.Exec(ctx, `UPDATE payments.payments SET status=$2,transaction_id=NULLIF($3,''),refund_id=NULLIF($4,''),
         refund_key_hash=NULLIF($5,''),updated_at=now(),payment_method=NULL,
-        next_check_at=CASE WHEN $6 THEN now()+interval '1 minute' END,
+        next_check_at=CASE WHEN $6 THEN now()+interval '1 minute'
+            WHEN $2 IN ('voided','failed') AND connection_id IS NOT NULL AND $3<>'' AND provider_name<>'mock'
+            THEN now()+interval '15 minutes' END,
         authorized_at=CASE WHEN $2='authorized' THEN now() ELSE authorized_at END,
         captured_at=CASE WHEN $2='captured' THEN COALESCE(captured_at,now()) ELSE captured_at END,
         refunded_at=CASE WHEN $2='refunded' THEN now() ELSE refunded_at END

@@ -19,6 +19,7 @@ import (
 func (s *Service) Reconcile(ctx context.Context) {
 	go s.periodic(ctx, 30*time.Second, s.collectBacklogMetrics)
 	go s.periodic(ctx, 10*time.Second, s.resumeOperations)
+	go s.periodic(ctx, 10*time.Second, s.processCompensations)
 	s.periodic(ctx, 30*time.Second, s.checkPending)
 }
 
@@ -98,7 +99,9 @@ func (s *Service) checkPending(ctx context.Context) error {
 		}
 	}
 	// An older replica must not claim a poll slot after credential rotation.
-	rows, err := s.repo.db.Query(ctx, `UPDATE payments.payments SET next_check_at=now()+interval '2 minutes'
+	rows, err := s.repo.db.Query(ctx, `UPDATE payments.payments SET next_check_at=CASE
+        WHEN status NOT IN ('failed','voided') THEN now()+interval '2 minutes'
+        WHEN updated_at>now()-interval '24 hours' THEN now()+interval '2 hours' END
         WHERE id IN (SELECT id FROM payments.payments p WHERE provider_name='stripe' AND next_check_at<=now()
         AND (($1 AND connection_id IS NULL) OR (NOT $1 AND EXISTS (
             SELECT FROM payments.connections c WHERE c.id=p.connection_id AND c.revision=$2)))

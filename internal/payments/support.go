@@ -27,6 +27,8 @@ type SupportCase struct {
 	ObservedAmount    int           `json:"observed_amount_minor,omitempty"`
 	ObservedCurrency  string        `json:"observed_currency,omitempty"`
 	PendingDelivery   bool          `json:"pending_delivery"`
+	Compensation      string        `json:"compensation,omitempty"`
+	CompensationID    uuid.UUID     `json:"compensation_id,omitzero"`
 	AgeSeconds        int64         `json:"age_seconds"`
 	Finding           string        `json:"finding"`
 }
@@ -63,8 +65,9 @@ func (r *Repository) supportPage(ctx context.Context, pair scope.Pair, provider 
         COALESCE(k.lease_id IS NOT NULL AND k.retry_at>now(),false),
         GREATEST(0,extract(epoch FROM now()-COALESCE(k.created_at,p.updated_at)))::bigint,
         EXISTS(SELECT FROM payments.outbox o WHERE o.aggregate_id=p.id AND o.application_id=p.application_id
-            AND o.shop_id=p.shop_id AND o.processed_at IS NULL)
+            AND o.shop_id=p.shop_id AND o.processed_at IS NULL),COALESCE(l.state,''),COALESCE(l.operation_id,$6::uuid)
         FROM payments.payments p
+        LEFT JOIN payments.late_settlements l ON l.payment_id=p.id
         LEFT JOIN LATERAL (
             SELECT operation_id,operation,response_status,lease_id,retry_at,created_at FROM payments.idempotency_keys
             WHERE payment_id=p.id AND application_id=p.application_id AND shop_id=p.shop_id
@@ -81,7 +84,7 @@ func (r *Repository) supportPage(ctx context.Context, pair scope.Pair, provider 
 		x := observation{pair: pair}
 		err := row.Scan(&x.PaymentID, &x.Provider, &x.LocalStatus, &x.AmountMinor, &x.Currency, &x.version,
 			&x.connectionID, &x.accountID, &x.captureMode,
-			&x.intent, &x.refundID, &x.OperationID, &x.kind, &x.code, &x.busy, &x.AgeSeconds, &x.PendingDelivery)
+			&x.intent, &x.refundID, &x.OperationID, &x.kind, &x.code, &x.busy, &x.AgeSeconds, &x.PendingDelivery, &x.Compensation, &x.CompensationID)
 		return x, err
 	})
 }
@@ -136,6 +139,17 @@ func (s *Service) inspect(ctx context.Context, x *observation) {
 // An unresolved authorization with no recorded Stripe ID must be escalated.
 // Never infer success from matching amounts or use a caller-supplied reference.
 func (s *Service) compareProvider(ctx context.Context, x *observation) string {
+	if x.Compensation != "" {
+		x.ProviderReference = x.intent
+		switch x.Compensation {
+		case "refunded":
+			return "matched"
+		case "review":
+			return "unknown"
+		default:
+			return "busy"
+		}
+	}
 	if x.busy {
 		return "busy"
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -46,7 +47,8 @@ func (r *Repository) ValidateScopes(ctx context.Context) error {
 	}
 	rows, err := r.pool.Query(ctx, `SELECT application_id,shop_id FROM orders.orders
         UNION SELECT application_id,shop_id FROM orders.outbox
-        UNION SELECT application_id,shop_id FROM orders.payment_inbox`)
+        UNION SELECT application_id,shop_id FROM orders.payment_inbox
+        UNION SELECT application_id,shop_id FROM orders.payment_attempts`)
 	if err != nil {
 		return err
 	}
@@ -152,20 +154,26 @@ func nullUUID(u uuid.UUID) interface{} {
 const orderColumns = `id, user_id, status, total_cents, currency, latest_payment_id,
     payment_status, payment_method, client_secret, next_action_url, cancellation_pending,
     cancellation_attempt, payment_command, created_at, updated_at, application_id, shop_id,
-    payment_version, payment_operation_id, payment_operation, method_id, capture_mode`
+    payment_version, payment_operation_id, payment_operation, method_id, capture_mode,
+    reservation_expires_at,attempt_no,command_tries,needs_review`
 
 func scanOrder(row pgx.Row) (*Order, error) {
 	var order Order
 	var paymentID, operationID pgtype.UUID
+	var expiry *time.Time
 	err := row.Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &paymentID,
 		&order.PaymentStatus, &order.paymentMethod, &order.clientSecret, &order.nextActionURL,
 		&order.CancellationPending, &order.cancellationAttempt, &order.command, &order.CreatedAt, &order.UpdatedAt,
-		&order.ApplicationID, &order.ShopID, &order.paymentVersion, &operationID, &order.operation, &order.MethodID, &order.CaptureMode)
+		&order.ApplicationID, &order.ShopID, &order.paymentVersion, &operationID, &order.operation, &order.MethodID, &order.CaptureMode,
+		&expiry, &order.attemptNo, &order.commandTries, &order.needsReview)
 	if err == pgx.ErrNoRows {
 		return nil, ErrOrderNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if expiry != nil {
+		order.ReservationExpiresAt = *expiry
 	}
 	if operationID.Valid {
 		order.operationID = uuid.UUID(operationID.Bytes)
@@ -279,15 +287,26 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paym
 		if order.orderState == before {
 			return nil
 		}
+		if order.Valid() && order.LatestPaymentID != uuid.Nil {
+			if err := saveAttempt(ctx, tx, order); err != nil {
+				return err
+			}
+		}
+		var expiry *time.Time
+		if !order.ReservationExpiresAt.IsZero() {
+			expiry = &order.ReservationExpiresAt
+		}
 		_, err = tx.Exec(ctx, `UPDATE orders SET status=$2, latest_payment_id=$3, payment_status=$4,
             payment_method=$5, client_secret=$6, next_action_url=$7, cancellation_pending=$8,
             cancellation_attempt=$9, payment_command=$10,
             command_at=CASE WHEN payment_command <> $10 THEN now() ELSE command_at END,
             payment_version=$11,payment_operation_id=$12,payment_operation=$13,
+            reservation_expires_at=$16,attempt_no=$17,method_id=$18,capture_mode=$19,needs_review=$20,
+            command_tries=CASE WHEN payment_command <> $10 THEN 0 ELSE command_tries END,
             updated_at=now() WHERE id=$1 AND application_id=$14 AND shop_id=$15`,
 			id, order.Status, nullUUID(order.LatestPaymentID), order.PaymentStatus, order.paymentMethod,
 			order.clientSecret, order.nextActionURL, order.CancellationPending, order.cancellationAttempt, order.command,
-			order.paymentVersion, nullUUID(order.operationID), order.operation, pair.ApplicationID, pair.ShopID)
+			order.paymentVersion, nullUUID(order.operationID), order.operation, pair.ApplicationID, pair.ShopID, expiry, order.attemptNo, order.MethodID, order.CaptureMode, order.needsReview)
 		if err != nil || order.Status == previous {
 			return err
 		}
@@ -310,7 +329,7 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paym
 // operation eligible for another worker after the lease expires.
 func (r *Repository) claimCommand(ctx context.Context, id uuid.UUID) (*Order, error) {
 	pair := scope.FromContext(ctx)
-	return scanOrder(r.pool.QueryRow(ctx, `UPDATE orders SET command_at=now()+interval '30 seconds'
+	return scanOrder(r.pool.QueryRow(ctx, `UPDATE orders SET command_at=now()+interval '30 seconds',command_tries=command_tries+1
         WHERE id=$1 AND application_id=$2 AND shop_id=$3 AND payment_command <> '' AND command_at <= now() RETURNING `+orderColumns, id, pair.ApplicationID, pair.ShopID))
 }
 

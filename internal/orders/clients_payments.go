@@ -67,6 +67,9 @@ func NewHTTPPaymentClient(baseURL, token string, logger *zap.Logger) *HTTPPaymen
 
 func (o *Order) paymentKey(op string) string {
 	if op == authorize {
+		if o.Valid() && o.attemptNo > 1 {
+			return "payments.create:" + o.LatestPaymentID.String()
+		}
 		return "payments.authorize:" + o.ID.String()
 	}
 	key := "payments." + op + ":" + o.LatestPaymentID.String()

@@ -56,6 +56,7 @@ func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
 	r.Post(base, guarded("orders.create", h.CreateOrder))
 	r.Post(base+"/payment-methods", guarded("orders.create", h.PaymentMethods))
 	r.Get(base+"/{id}", guarded("orders.read", h.GetOrder))
+	r.Post(base+"/{id}/payment-attempts", guarded("orders.create", h.RetryPayment))
 	r.Post(base+"/{id}/cancel", guarded("orders.cancel", h.CancelOrder))
 }
 
@@ -141,8 +142,28 @@ func (h *Handler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 	h.respondJSON(w, http.StatusCreated, order.ToResponse())
 }
 
+func (h *Handler) RetryPayment(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	var req PaymentAttemptRequest
+	if err != nil || id == uuid.Nil || len(r.Header.Values("Idempotency-Key")) != 1 || !decodeCheckout(w, r, &req) {
+		h.respondError(w, http.StatusBadRequest, "invalid payment attempt")
+		return
+	}
+	req.IdempotencyKey = r.Header.Get("Idempotency-Key")
+	order, err := h.service.RetryPayment(r.Context(), id, owner(r), &req)
+	if err != nil {
+		h.checkoutError(w, err)
+		return
+	}
+	h.respondJSON(w, http.StatusOK, order.ToResponse())
+}
+
 func (h *Handler) checkoutError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrOrderNotFound):
+		h.respondError(w, http.StatusNotFound, "order not found")
+	case errors.Is(err, ErrAttemptConflict):
+		h.respondError(w, http.StatusConflict, ErrAttemptConflict.Error())
 	case errors.Is(err, ErrCheckoutConflict):
 		h.respondError(w, http.StatusConflict, ErrCheckoutConflict.Error())
 	case errors.Is(err, ErrInvalidOrder):

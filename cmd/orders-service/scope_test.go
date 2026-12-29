@@ -62,3 +62,24 @@ func TestScopedConfig(t *testing.T) {
 		t.Fatal("insecure payments endpoint allowed")
 	}
 }
+
+func TestReservationTTL(t *testing.T) {
+	t.Setenv("ORDERS_ACCESS_FILE", "")
+	t.Setenv("ORDERS_PAYMENTS_ACCESS_FILE", "")
+	t.Setenv("ORDERS_CATALOG_ACCESS_FILE", "")
+	t.Setenv("ORDERS_SERVICE_TOKEN", "legacy")
+	t.Setenv("PAYMENTS_SERVICE_TOKEN", "legacy")
+	for _, raw := range []string{"no", "0", "-1m"} {
+		t.Setenv("ORDERS_RESERVATION_TTL", raw)
+		if loadConfig().validate() == nil {
+			t.Fatalf("accepted TTL %q", raw)
+		}
+	}
+	for raw, want := range map[string]string{"": "15m0s", "35s": "35s"} {
+		t.Setenv("ORDERS_RESERVATION_TTL", raw)
+		cfg := loadConfig()
+		if err := cfg.validate(); err != nil || cfg.ReservationTTL.String() != want {
+			t.Fatalf("unexpected TTL for %q: %v", raw, err)
+		}
+	}
+}

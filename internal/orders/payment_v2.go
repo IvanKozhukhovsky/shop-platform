@@ -24,6 +24,8 @@ import (
 
 const create = "create"
 
+var errPaymentRejected = errors.New("payment request not accepted")
+
 func NewScopedPaymentClient(baseURL string, policy *scope.Policy, log *zap.Logger) *HTTPPaymentClient {
 	client := NewHTTPPaymentClient(baseURL, "", log)
 	client.policy = policy
@@ -50,7 +52,10 @@ func (s *Service) readPayment(ctx context.Context, o *Order) (paymentv2.Payment,
 }
 
 func (c *HTTPPaymentClient) Read(ctx context.Context, o *Order) (paymentv2.Payment, error) {
-	p, _, err := c.requestV2(ctx, o, "read", nil)
+	p, code, err := c.requestV2(ctx, o, "read", nil)
+	if code == http.StatusNotFound {
+		return paymentv2.Payment{}, errPaymentMissing
+	}
 	return p, err
 }
 
@@ -77,11 +82,11 @@ func (c *HTTPPaymentClient) executeV2(ctx context.Context, o *Order) (paymentRes
 		// original attempt has been verified in this exact scope.
 		if operation == void && code == http.StatusConflict {
 			actual, readErr := c.Read(ctx, o)
-			if readErr == nil && actual.Data.Status == "captured" {
+			if readErr == nil && actual.Data.PaymentVersion > o.paymentVersion {
 				return paymentResult{snapshot: &actual}, nil
 			}
 		}
-		if operation == create && code == http.StatusBadRequest {
+		if operation == create && errors.Is(err, errPaymentRejected) && o.commandTries <= 1 {
 			return paymentResult{declined: true}, nil
 		}
 		return paymentResult{}, err
@@ -132,6 +137,16 @@ func (c *HTTPPaymentClient) doV2(ctx context.Context, pair scope.Pair, op, suffi
 	code := resp.StatusCode
 	switch code {
 	case http.StatusOK, http.StatusAccepted, http.StatusPaymentRequired:
+	case http.StatusBadRequest:
+		// An arbitrary proxy error cannot prove that no payment was created.
+		var rejection struct {
+			Code string `json:"code"`
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+		if err == nil && len(body) <= 4096 && json.Unmarshal(body, &rejection) == nil && rejection.Code == "invalid_request" {
+			return code, errPaymentRejected
+		}
+		return code, errors.New("unverified payment rejection")
 	default:
 		return code, fmt.Errorf("payments returned HTTP %d", code)
 	}
@@ -196,7 +211,7 @@ func (o *Order) applySnapshot(d paymentv2.Data) error {
 	if !matchesSnapshot(o, d) || (o.CaptureMode != "manual" && (d.Operation == capture || d.Status == "authorized")) {
 		return errors.New("payment does not match order")
 	}
-	if d.PaymentVersion <= o.paymentVersion || o.Status == OrderStatusFailed || o.Status == OrderStatusCancelled {
+	if d.PaymentVersion <= o.paymentVersion || o.Status == OrderStatusFailed || o.Status == OrderStatusCancelled || o.PaymentStatus == "failed" || o.PaymentStatus == "voided" {
 		return nil
 	}
 	if o.operationID != uuid.Nil && o.operationID != d.OperationID && o.operation == d.Operation {
@@ -225,14 +240,21 @@ func (o *Order) applySnapshot(d paymentv2.Data) error {
 	default:
 		return errors.New("unknown payment operation")
 	}
+	// Check the deadline while the order is locked, including when the
+	// expiry worker has not yet run. A late capture always needs a refund.
+	if o.Status == OrderStatusPending && o.expired() && !o.CancellationPending {
+		o.CancellationPending = true
+		o.cancellationAttempt++
+	}
+	o.needsReview = false
 	switch d.OperationStatus {
 	case "pending":
 		if d.Operation == create {
 			o.paymentMethod, o.command, o.PaymentStatus = "", "", d.Status
-			if o.CancellationPending {
+			if o.CancellationPending && d.Status == "requires_action" {
 				o.command = void
 			}
-		} else if o.command == d.Operation {
+		} else if o.command == d.Operation || (o.CancellationPending && d.Operation == capture) {
 			o.command = ""
 			o.PaymentStatus = map[string]string{capture: "capturing", refund: "refund_pending", void: "void_pending"}[d.Operation]
 		}
@@ -300,6 +322,9 @@ func (s *Service) handlePaymentV2(ctx context.Context, e *kafka.Event) error {
 	}
 	var dispatch bool
 	_, err = s.updateWithReceipt(ctx, id, &receipt, func(current *Order) error {
+		if current.LatestPaymentID != data.PaymentID {
+			return nil
+		}
 		before := current.command
 		if err := current.applySnapshot(data); err != nil {
 			return err
@@ -318,7 +343,7 @@ func (s *Service) handlePaymentV2(ctx context.Context, e *kafka.Event) error {
 // No v2 action is persisted in Orders. Only the authenticated owner GET
 // looks up the current action after checking the order's scope and buyer.
 func (s *Service) ownerAction(ctx context.Context, o *Order) error {
-	if !o.Valid() || o.Status != OrderStatusPending || o.PaymentStatus != "requires_action" || o.CancellationPending {
+	if !o.Valid() || o.Status != OrderStatusPending || o.PaymentStatus != "requires_action" || o.CancellationPending || o.expired() {
 		return nil
 	}
 	p, readErr := s.readPayment(ctx, o)
@@ -329,7 +354,7 @@ func (s *Service) ownerAction(ctx context.Context, o *Order) error {
 		return err
 	}
 	*o = *current
-	if o.Status != OrderStatusPending || o.PaymentStatus != "requires_action" || o.CancellationPending {
+	if o.Status != OrderStatusPending || o.PaymentStatus != "requires_action" || o.CancellationPending || o.expired() {
 		return nil
 	}
 	if readErr != nil {

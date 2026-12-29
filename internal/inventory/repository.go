@@ -25,6 +25,7 @@ var (
 	ErrInvalidQuantity     = errors.New("invalid order, product or quantity")
 	ErrRequestConflict     = errors.New("request does not match previous operation")
 	ErrOrderReleased       = errors.New("reservation already released")
+	errConfirmedStock      = errors.New("insufficient stock for confirmed order")
 )
 
 type reservationSource string
@@ -229,13 +230,18 @@ func (r *Repository) reserveStock(ctx context.Context, source reservationSource,
 	orderID := req.OrderID
 	var reservations []*ReservationResponse
 	err = r.mutate(ctx, key, CreateReservationRequest{OrderID: orderID, Items: items}, &reservations, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+		// A confirmation received during a replay can precede the basket.
+		// Complete that decision under the same lock used for normal creation.
+		var decision string
+		err := tx.QueryRow(ctx, `
 			INSERT INTO inventory.reservation_orders (order_id, source, items, outcome,application_id,shop_id) VALUES ($1, $2, $3, 'reserved',$4,$5)
-			ON CONFLICT (application_id,shop_id,order_id,source) DO NOTHING`, orderID, source, items, p.ApplicationID, p.ShopID)
-		if err != nil {
+			ON CONFLICT (application_id,shop_id,order_id,source) DO UPDATE
+			SET outcome='committed', items=EXCLUDED.items WHERE reservation_orders.outcome='awaiting_items'
+			RETURNING outcome`, orderID, source, items, p.ApplicationID, p.ShopID).Scan(&decision)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
+		if errors.Is(err, pgx.ErrNoRows) {
 			var outcome string
 			var matches bool
 			err := tx.QueryRow(ctx, `SELECT outcome, items = $3 FROM inventory.reservation_orders
@@ -270,6 +276,11 @@ func (r *Repository) reserveStock(ctx context.Context, source reservationSource,
 				return err
 			}
 			if available < item.Qty {
+				if decision == string(ReservationStatusCommitted) {
+					// A paid sale cannot be rejected as a new reservation. Leave
+					// the early confirmation intact and retry after stock repair.
+					return errConfirmedStock
+				}
 				if _, err := tx.Exec(ctx, `UPDATE inventory.reservation_orders SET outcome = 'insufficient' WHERE order_id = $1 AND source = $2 AND application_id=$3 AND shop_id=$4`, orderID, source, p.ApplicationID, p.ShopID); err != nil {
 					return err
 				}
@@ -291,7 +302,7 @@ func (r *Repository) reserveStock(ctx context.Context, source reservationSource,
 				item.Qty, item.ProductID, p.ApplicationID, p.ShopID); err != nil {
 				return err
 			}
-			reservation := &ReservationResponse{OrderID: orderID, ProductID: item.ProductID, Qty: item.Qty, Status: string(ReservationStatusReserved)}
+			reservation := &ReservationResponse{OrderID: orderID, ProductID: item.ProductID, Qty: item.Qty, Status: decision}
 			err := tx.QueryRow(ctx, `
 				INSERT INTO inventory.reservations (order_id, product_id, qty, status, source,application_id,shop_id) VALUES ($1, $2, $3, $4, $5,$6,$7)
 				RETURNING id, created_at, updated_at`, orderID, item.ProductID, item.Qty, reservation.Status, source, p.ApplicationID, p.ShopID,
@@ -307,6 +318,9 @@ func (r *Repository) reserveStock(ctx context.Context, source reservationSource,
 		if source != ordersReservation {
 			return nil
 		}
+		if decision == string(ReservationStatusCommitted) {
+			return enqueueCommitted(ctx, tx, orderID, traceID)
+		}
 		return enqueue(ctx, tx, orderID, "inventory.reserved", traceID, map[string]any{
 			"order_id": orderID, "reservations": payload,
 		})
@@ -317,13 +331,52 @@ func (r *Repository) reserveStock(ctx context.Context, source reservationSource,
 	return reservations, nil
 }
 
+func enqueueCommitted(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, traceID string) error {
+	return enqueue(ctx, tx, orderID, "inventory.committed", traceID, map[string]any{
+		"order_id": orderID, "source_event": "order.confirmed",
+	})
+}
+
+func (r *Repository) commitOrder(ctx context.Context, orderID uuid.UUID, traceID string) error {
+	p := scope.FromContext(ctx)
+	if !p.Valid() || !slices.Contains(r.pairs, p) {
+		return errScope
+	}
+	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		var outcome string
+		err := tx.QueryRow(ctx, `
+			INSERT INTO inventory.reservation_orders (order_id,source,items,outcome,application_id,shop_id)
+			VALUES ($1,'orders','[]','awaiting_items',$2,$3)
+			ON CONFLICT (application_id,shop_id,order_id,source) DO UPDATE
+			SET outcome='committed' WHERE reservation_orders.outcome='reserved'
+			RETURNING outcome`, orderID, p.ApplicationID, p.ShopID).Scan(&outcome)
+		if errors.Is(err, pgx.ErrNoRows) || outcome == "awaiting_items" {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// Availability was already reduced by order.created.
+		tag, err := tx.Exec(ctx, `UPDATE inventory.reservations SET status='committed',updated_at=now()
+			WHERE order_id=$1 AND application_id=$2 AND shop_id=$3 AND source='orders' AND status='reserved'`,
+			orderID, p.ApplicationID, p.ShopID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrReservationNotFound
+		}
+		return enqueueCommitted(ctx, tx, orderID, traceID)
+	})
+}
+
 // Only rows transitioned by this transaction can put units back into stock.
 func release(ctx context.Context, tx pgx.Tx, source reservationSource, orderID uuid.UUID, id *uuid.UUID) error {
 	p := scope.FromContext(ctx)
 	_, err := tx.Exec(ctx, `
 		WITH released AS (
 			UPDATE inventory.reservations SET status = 'released', updated_at = NOW(), released_at = NOW()
-			WHERE order_id = $1 AND source = $2 AND application_id=$4 AND shop_id=$5 AND ($3::uuid IS NULL OR id = $3) AND status = 'reserved'
+			WHERE order_id = $1 AND source = $2 AND application_id=$4 AND shop_id=$5 AND ($3::uuid IS NULL OR id = $3) AND status IN ('reserved','committed')
 			RETURNING product_id, qty
 		), totals AS (
 			SELECT product_id, SUM(qty) AS qty FROM released GROUP BY product_id
@@ -362,6 +415,9 @@ func (r *Repository) ReleaseReservation(ctx context.Context, id uuid.UUID, trace
 }
 
 func (r *Repository) ReleaseReservationsByOrderID(ctx context.Context, orderID uuid.UUID, sourceEvent, traceID string) error {
+	if orderID == uuid.Nil || (sourceEvent != "order.failed" && sourceEvent != "order.cancelled") {
+		return ErrInvalidQuantity
+	}
 	p := scope.FromContext(ctx)
 	if !slices.Contains(r.pairs, p) {
 		return errScope
@@ -370,7 +426,10 @@ func (r *Repository) ReleaseReservationsByOrderID(ctx context.Context, orderID u
 		// Record even an early cancellation, so a late order.created cannot reserve it again.
 		tag, err := tx.Exec(ctx, `
 			INSERT INTO inventory.reservation_orders (order_id, source, items, outcome,application_id,shop_id) VALUES ($1, 'orders', '[]', 'released',$2,$3)
-			ON CONFLICT (application_id,shop_id,order_id,source) DO UPDATE SET outcome = 'released' WHERE reservation_orders.outcome <> 'released'`, orderID, p.ApplicationID, p.ShopID)
+			ON CONFLICT (application_id,shop_id,order_id,source) DO UPDATE SET outcome = 'released'
+			WHERE reservation_orders.outcome <> 'released'
+			AND ($4 = 'order.cancelled' OR reservation_orders.outcome NOT IN ('committed','awaiting_items'))`,
+			orderID, p.ApplicationID, p.ShopID, sourceEvent)
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}

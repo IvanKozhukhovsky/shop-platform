@@ -9,6 +9,12 @@ export class CheckoutError extends Error {
   }
 }
 
+export function canRetry(order, now = Date.now()) {
+  return order?.can_retry === true && order.status === 'pending' && !order.cancellation_pending &&
+    ['failed', 'voided'].includes(order.payment_status) && validID(order.latest_payment_id) &&
+    Date.parse(order.reservation_expires_at) > now
+}
+
 // Only a pending key or order ID survives a refresh. Never persist credentials.
 export function checkout(store, jwt, storage, request = fetch) {
   const { application_id: app, shop_id: shop } = store
@@ -22,7 +28,7 @@ export function checkout(store, jwt, storage, request = fetch) {
   const key = 'checkout:' + app + ':' + shop
   const pendingKey = key + ':pending'
   const items = store.items.map(({ product_id, qty }) => ({ product_id, qty }))
-  let quote
+  let quote, retry, submitting = false
 
   async function call(path, body, idempotencyKey) {
     const headers = { Authorization: 'Bearer ' + jwt }
@@ -39,63 +45,103 @@ export function checkout(store, jwt, storage, request = fetch) {
       throw new CheckoutError('Исход оформления неизвестен. Проверьте заказ в магазине перед повтором.')
     }
     if (res.status === 404) throw new CheckoutError('Заказ недоступен этому покупателю.')
-    if (res.status !== (idempotencyKey ? 201 : 200)) throw new CheckoutError('Не удалось проверить состояние заказа.')
+    if (res.status !== (path === '' ? 201 : 200)) throw new CheckoutError('Не удалось проверить состояние заказа.')
     const data = await res.json()
     if (data.application_id !== app || data.shop_id !== shop) throw new CheckoutError('Ответ относится к другому магазину.')
     return data
   }
 
   const orderID = () => storage.getItem(key)
-  const pending = () => storage.getItem(pendingKey)
+  const attemptKey = id => key + ':attempt:' + id
+  const pending = () => {
+    if (!retry) return storage.getItem(pendingKey)
+    const [previous, id] = (storage.getItem(attemptKey(retry.id)) || '').split(':')
+    return previous === retry.latest_payment_id ? id : undefined
+  }
   async function status() {
     const id = orderID()
     if (!validID(id)) throw new CheckoutError('Некорректный номер заказа.')
     const order = await call('/' + id)
     if (order.id !== id) throw new CheckoutError('Ответ относится к другому заказу.')
+    const prior = storage.getItem(attemptKey(id))
+    if (prior && validID(order.latest_payment_id) && prior.split(':')[0] !== order.latest_payment_id) {
+      storage.removeItem(attemptKey(id))
+    }
     return order
+  }
+
+  async function submit(methodID, adapter) {
+    const method = quote?.methods.find(m => m.method_id === methodID)
+    if (!method || (retry ? !canRetry(retry) : orderID())) throw new CheckoutError('Обновите доступные способы оплаты.')
+    const body = retry ? { method_id: methodID } :
+      { items, currency: quote.currency, method_id: methodID, expected_amount_minor: quote.amount_minor }
+    if (method.instrument_required) {
+      const token = await adapter.tokenize(methodID)
+      if (typeof token !== 'string' || new TextEncoder().encode(token).length > 1024 ||
+          /[\s\p{Cc}]/u.test(token) || !/\p{L}/u.test(token)) {
+        throw new CheckoutError('Виджет не вернул токен платёжного средства.')
+      }
+      body.instrument_token = token
+    }
+    if (retry) {
+      // Tokenization may take longer than the reservation or another attempt.
+      const current = await status()
+      if (!canRetry(current) || current.latest_payment_id !== retry.latest_payment_id) return current
+    }
+    const previous = pending()
+    const id = previous || crypto.randomUUID()
+    const slot = retry ? attemptKey(retry.id) : pendingKey
+    const path = retry ? '/' + retry.id + '/payment-attempts' : ''
+    storage.setItem(slot, retry ? retry.latest_payment_id + ':' + id : id)
+    // Retry a lost HTTP response once with the exact same body and key.
+    let order
+    try {
+      order = await call(path, body, id)
+    } catch (err) {
+      // A 400 on a retry cannot disprove that the first POST succeeded.
+      if (!previous && err.status === 400) storage.removeItem(slot)
+      if (err instanceof CheckoutError) throw err
+      order = await call(path, body, id)
+    }
+    if (!validID(order.id) || (retry && order.id !== retry.id)) throw new CheckoutError('Не удалось проверить номер заказа.')
+    if (retry && (!validID(order.latest_payment_id) || order.latest_payment_id === retry.latest_payment_id)) {
+      throw new CheckoutError('Проверьте состояние новой попытки в магазине.')
+    }
+    quote = undefined
+    storage.setItem(key, order.id)
+    storage.removeItem(slot)
+    return status()
   }
 
   return {
     orderID, status, pending,
-    reset: () => storage.removeItem(key),
-    async methods() {
+    reset() {
+      if (orderID()) storage.removeItem(attemptKey(orderID()))
+      storage.removeItem(key)
+    },
+    async methods(order) {
+      if (submitting || (order ? !canRetry(order) || order.id !== orderID() : orderID())) {
+        throw new CheckoutError('Проверьте статус заказа.')
+      }
       quote = undefined
-      const result = await call('/payment-methods', { items, currency: store.currency })
-      if (!positive(result.amount_minor) || !/^[A-Z]{3}$/.test(result.currency) || !Array.isArray(result.methods)) {
+      retry = order
+      const basket = order ? { order_id: order.id } : { items, currency: store.currency }
+      const result = await call('/payment-methods', basket)
+      if (!positive(result.amount_minor) || !/^[A-Z]{3}$/.test(result.currency) || !Array.isArray(result.methods) ||
+          (order && (order.currency !== result.currency || order.total_cents !== result.amount_minor))) {
         throw new CheckoutError('Магазин вернул некорректную сумму или способы оплаты.')
       }
       quote = result
       return quote
     },
     async submit(methodID, adapter) {
-      const method = quote?.methods.find(m => m.method_id === methodID)
-      if (!method || orderID()) throw new CheckoutError('Обновите доступные способы оплаты.')
-      const body = { items, currency: quote.currency, method_id: methodID, expected_amount_minor: quote.amount_minor }
-      if (method.instrument_required) {
-        const token = await adapter.tokenize(methodID)
-        if (typeof token !== 'string' || new TextEncoder().encode(token).length > 1024 ||
-            /[\s\p{Cc}]/u.test(token) || !/\p{L}/u.test(token)) {
-          throw new CheckoutError('Виджет не вернул токен платёжного средства.')
-        }
-        body.instrument_token = token
-      }
-      const previous = pending()
-      const id = previous || crypto.randomUUID()
-      storage.setItem(pendingKey, id)
-      // Retry a lost HTTP response once with the exact same body and key.
-      let order
+      if (submitting) throw new CheckoutError('Запрос уже выполняется.')
+      submitting = true
       try {
-        order = await call('', body, id)
-      } catch (err) {
-        // A 400 on a retry cannot disprove that the first POST succeeded.
-        if (!previous && err.status === 400) storage.removeItem(pendingKey)
-        if (err instanceof CheckoutError) throw err
-        order = await call('', body, id)
+        return await submit(methodID, adapter)
+      } finally {
+        submitting = false
       }
-      if (!validID(order.id)) throw new CheckoutError('Не удалось получить номер заказа.')
-      storage.setItem(key, order.id)
-      storage.removeItem(pendingKey)
-      return status()
     },
   }
 }
@@ -103,7 +149,8 @@ export function checkout(store, jwt, storage, request = fetch) {
 export function paymentAction(order, adapter, now = Date.now) {
   const a = order.next_action
   if (!a || order.status !== 'pending' || order.payment_status !== 'requires_action' || order.cancellation_pending) return null
-  const expires = Date.parse(a.expires_at)
+  const expires = Math.min(Date.parse(a.expires_at),
+    order.reservation_expires_at ? Date.parse(order.reservation_expires_at) : Infinity)
   const valid = () => expires > now()
   if (!valid()) return null
   function action(run) {

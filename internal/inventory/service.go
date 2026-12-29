@@ -71,13 +71,16 @@ func (s *Service) ReleaseReservation(ctx context.Context, id uuid.UUID, traceID 
 // Validate the same scope and order identity for cancellations as for creation.
 func (s *Service) HandleOrderEvent(ctx context.Context, event *kafka.Event) error {
 	switch event.EventType {
-	case "order.created", "order.cancelled", "order.failed":
+	case "order.created", "order.cancelled", "order.failed", "order.confirmed":
 	default:
 		return nil
 	}
 	p, err := scope.OrderEventPair(event.Topic, event.SchemaVersion, event.AggregateID, event.Data, s.repo.pairs)
 	if err != nil {
 		return err
+	}
+	if selected := scope.FromContext(ctx); selected.Valid() && selected != p {
+		return errScope
 	}
 	var data OrderCreatedEventData
 	if err := json.Unmarshal(event.Data, &data); err != nil {
@@ -95,10 +98,20 @@ func (s *Service) HandleOrderEvent(ctx context.Context, event *kafka.Event) erro
 }
 
 func (s *Service) HandleOrderTerminal(ctx context.Context, orderID uuid.UUID, sourceEvent, traceID string) error {
-	if orderID == uuid.Nil || (sourceEvent != "order.cancelled" && sourceEvent != "order.failed") {
+	if orderID == uuid.Nil {
 		return ErrInvalidQuantity
 	}
-	return s.repo.ReleaseReservationsByOrderID(ctx, orderID, sourceEvent, traceID)
+	switch sourceEvent {
+	case "order.confirmed":
+		if !scope.FromContext(ctx).Valid() {
+			return nil // Legacy deployments do not track the sale separately.
+		}
+		return s.repo.commitOrder(ctx, orderID, traceID)
+	case "order.cancelled", "order.failed":
+		return s.repo.ReleaseReservationsByOrderID(ctx, orderID, sourceEvent, traceID)
+	default:
+		return ErrInvalidQuantity
+	}
 }
 
 func (s *Service) HandleOrderCreated(ctx context.Context, eventData *OrderCreatedEventData, traceID string) error {
