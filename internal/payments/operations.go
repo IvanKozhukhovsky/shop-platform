@@ -146,6 +146,12 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 			if tag.RowsAffected() == 0 {
 				return errConflict
 			}
+			if op.Create != nil && op.Create.SavedInstrumentID != uuid.Nil {
+				if _, err := tx.Exec(ctx, `INSERT INTO payments.payment_instruments(payment_id,connection_id,owner_id,instrument_id)
+				 VALUES($1,$2,$3,$4)`, op.PaymentID, c.ID, op.Create.OwnerID, op.Create.SavedInstrumentID); err != nil {
+					return err
+				}
+			}
 		}
 		p, err := lockPayment(ctx, tx, op.PaymentID, op.Pair)
 		if err != nil {

@@ -14,6 +14,7 @@ type Config struct {
 	JWTSecret          string
 	OrdersServiceToken string
 	OrdersAccess       *scope.Policy
+	InstrumentsAccess  *scope.Policy
 	CatalogAccess      *scope.Policy
 	InventoryAccess    *scope.Policy
 	ReportingAccess    *scope.Policy
@@ -75,12 +76,13 @@ func LoadConfig() *Config {
 		Reporting:     getEnvOrDefault("REPORTING_SERVICE_URL", defaultReportingEndpoint),
 	}
 	access := loadUserPolicy(env, "GATEWAY_ORDERS_ACCESS_FILE", services.Orders)
+	instruments := loadUserPolicy(env, "GATEWAY_INSTRUMENTS_ACCESS_FILE", services.Payments)
 	catalog := loadUserPolicy(env, "GATEWAY_CATALOG_ACCESS_FILE", services.Catalog)
 	inventory := loadUserPolicy(env, "GATEWAY_INVENTORY_ACCESS_FILE", services.Inventory)
 	reporting := loadUserPolicy(env, "GATEWAY_REPORTING_ACCESS_FILE", services.Reporting)
 	if access != nil {
 		ordersToken = ""
-	} else if catalog != nil || inventory != nil || reporting != nil {
+	} else if catalog != nil || inventory != nil || reporting != nil || instruments != nil {
 		panic("scoped services require GATEWAY_ORDERS_ACCESS_FILE")
 	}
 
@@ -118,6 +120,7 @@ func LoadConfig() *Config {
 		JWTSecret:          jwtSecret,
 		OrdersServiceToken: ordersToken,
 		OrdersAccess:       access,
+		InstrumentsAccess:  instruments,
 		LogLevel:           logLevel,
 		RateLimitRPS:       rateLimitRPS,
 		RateLimitBurst:     rateLimitBurst,

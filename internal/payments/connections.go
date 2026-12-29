@@ -134,8 +134,8 @@ func (r *ProviderRegistry) selectConnection(ctx context.Context, tx pgx.Tx, op *
 				return nil, errConnection
 			}
 		}
-		if !c.provider.ValidateInstrument(in.MethodID, in.CaptureMode, in.InstrumentToken) {
-			return nil, errInvalidRequest
+		if err := o.checkInstrument(ctx, tx, in.OwnerID, in.SavedInstrumentID, in.InstrumentToken); err != nil {
+			return nil, err
 		}
 		return c, nil
 	}

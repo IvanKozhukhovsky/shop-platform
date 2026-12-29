@@ -2,16 +2,126 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: Payments API v2
-  version: 2.1.0
+  version: 2.2.0
   description: |
     Межсервисный API включается через PAYMENTS_ACCESS_FILE и PAYMENTS_CONNECTIONS_FILE.
     Учетные данные сервиса связывают приложение с разрешёнными магазинами и операциями.
     Параметры пути сами по себе доступа не дают.
+    Для сохранённой карты укажите owner_id из сессии и saved_instrument_id вместе.
+    Проверка и создание с этими полями дополнительно требуют payments.instruments.use.
+    Внешний клиент не может задавать owner_id. Поля отсутствуют в ответе об оплате и событиях.
 servers:
   - url: https://payments.example.invalid
 security:
   - serviceIdentity: []
 paths:
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/instruments/setup:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+    post:
+      operationId: setupPaymentInstrument
+      summary: Начать привязку с явным согласием на повторные оплаты в присутствии покупателя
+      description: При повторе используйте прежний ключ в течение 15 минут до подтверждения. Передайте client_secret только SDK владельца.
+      x-required-permission: payments.instruments.setup
+      parameters:
+        - {in: header, name: Idempotency-Key, required: true, schema: {type: string, pattern: '^[!-~]{1,255}$'}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetupInstrument'}
+      responses:
+        '200':
+          description: Успешная операция
+          headers:
+            Cache-Control: {schema: {type: string, const: 'private, no-store'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstrumentSetup'}
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {description: Повторите исходный запрос без изменения параметров и ключа}
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/instruments/confirm:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+    post:
+      operationId: confirmPaymentInstrument
+      summary: Проверить результат привязки у провайдера
+      description: Повтор с тем же setup_id возвращает прежнюю карту, пока она доступна. Без успешной проверки SetupIntent и PaymentMethod привязка запрещена.
+      x-required-permission: payments.instruments.setup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ConfirmInstrument'}
+      responses:
+        '200':
+          description: Успешная операция
+          headers:
+            Cache-Control: {schema: {type: string, const: 'private, no-store'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInstrument'}
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {description: Привязка или карта недоступна этому покупателю в указанном магазине}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {description: Повторите исходный запрос без изменения параметров и ключа}
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/instruments/list:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+    post:
+      operationId: listPaymentInstrument
+      summary: Получить доступные карты покупателя в магазине
+      description: Просроченные и отозванные карты исключаются. Перед созданием заказа проверьте выбор через payments/methods.
+      x-required-permission: payments.instruments.read
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ListInstruments'}
+      responses:
+        '200':
+          description: Успешная операция
+          headers:
+            Cache-Control: {schema: {type: string, const: 'private, no-store'}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SavedInstruments'}
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {description: Повторите исходный запрос без изменения параметров и ключа}
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/instruments/detach:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+    post:
+      operationId: detachPaymentInstrument
+      summary: Отозвать согласие и отвязать карту
+      description: Повторите с теми же UUID при неизвестном исходе. Блокировка новых попыток вступает в силу при локальном отзыве согласия.
+      x-required-permission: payments.instruments.detach
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DetachInstrument'}
+      responses:
+        '202':
+          description: Карта заблокирована локально. Payments повторит отвязку у провайдера.
+        '204':
+          description: Отвязка завершена
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {description: Привязка или карта недоступна этому покупателю в указанном магазине}
+        '503': {description: Повторите исходный запрос без изменения параметров и ключа}
   /api/v2/applications/{application_id}/shops/{shop_id}/payments/methods:
     parameters:
       - $ref: '#/components/parameters/Application'
@@ -310,13 +420,90 @@ components:
               - properties:
                   code: { enum: [outcome_unknown, unavailable] }
   schemas:
+    InstrumentID:
+      $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+      pattern: '^[0-9a-f-]{36}$'
+    InstrumentOwner:
+      $ref: '#/components/schemas/InstrumentID'
+      writeOnly: true
+      description: Идентификатор владельца из аутентифицированной сессии. Передаётся только доверенным сервером.
+    SetupInstrument:
+      type: object
+      additionalProperties: false
+      required: [owner_id, currency, consent]
+      properties:
+        owner_id: {$ref: '#/components/schemas/InstrumentOwner'}
+        currency: {$ref: '../contracts/payments/payment.schema.json#/$defs/currency'}
+        consent: {type: boolean, const: true}
+    InstrumentSetup:
+      type: object
+      additionalProperties: false
+      required: [setup_id, client_secret, expires_at]
+      properties:
+        setup_id: {$ref: '#/components/schemas/InstrumentID'}
+        client_secret: {type: string, minLength: 1, maxLength: 512}
+        expires_at: {type: string, format: date-time}
+    ConfirmInstrument:
+      type: object
+      additionalProperties: false
+      required: [owner_id, setup_id]
+      properties:
+        owner_id: {$ref: '#/components/schemas/InstrumentOwner'}
+        setup_id: {$ref: '#/components/schemas/InstrumentID'}
+    ListInstruments:
+      type: object
+      additionalProperties: false
+      required: [owner_id]
+      properties:
+        owner_id: {$ref: '#/components/schemas/InstrumentOwner'}
+    DetachInstrument:
+      type: object
+      additionalProperties: false
+      required: [owner_id, saved_instrument_id]
+      properties:
+        owner_id: {$ref: '#/components/schemas/InstrumentOwner'}
+        saved_instrument_id: {$ref: '#/components/schemas/InstrumentID'}
+    SavedInstrument:
+      type: object
+      additionalProperties: false
+      required: [saved_instrument_id, brand, last4, exp_month, exp_year]
+      properties:
+        saved_instrument_id: {$ref: '#/components/schemas/InstrumentID'}
+        brand: {type: string, enum: [amex, cartes_bancaires, diners, discover, eftpos_au, jcb, link, mastercard, unionpay, visa, unknown]}
+        last4: {type: string, pattern: '^[0-9]{4}$'}
+        exp_month: {type: integer, minimum: 1, maximum: 12}
+        exp_year: {type: integer, minimum: 2000, maximum: 9999}
+    SavedInstruments:
+      type: object
+      additionalProperties: false
+      required: [instruments]
+      properties:
+        instruments:
+          type: array
+          items: {$ref: '#/components/schemas/SavedInstrument'}
+    SavedSelection:
+      type: object
+      dependentRequired:
+        owner_id: [saved_instrument_id]
+        saved_instrument_id: [owner_id, method_id]
+      if: {required: [saved_instrument_id]}
+      then:
+        not: {required: [instrument_token]}
+        properties:
+          method_id: {const: card}
+          capture_mode: {const: manual}
     MethodQuery:
       type: object
+      description: Передавайте либо разовый токен, либо сохранённую карту с идентификатором владельца.
+      allOf:
+        - $ref: '#/components/schemas/SavedSelection'
       additionalProperties: false
       required: [amount_minor, currency]
       dependentRequired:
         instrument_token: [method_id]
       properties:
+        owner_id: {$ref: '#/components/schemas/InstrumentOwner'}
+        saved_instrument_id: {$ref: '#/components/schemas/InstrumentID'}
         amount_minor:
           $ref: '../contracts/payments/payment.schema.json#/$defs/amount'
         currency:
@@ -353,9 +540,13 @@ components:
               instrument_required: {type: boolean}
     CreatePayment:
       type: object
+      allOf:
+        - $ref: '#/components/schemas/SavedSelection'
       additionalProperties: false
       required: [external_order_id, payment_id, amount_minor, currency, method_id, capture_mode]
       properties:
+        owner_id: {$ref: '#/components/schemas/InstrumentOwner'}
+        saved_instrument_id: {$ref: '#/components/schemas/InstrumentID'}
         external_order_id:
           $ref: '../contracts/payments/payment.schema.json#/$defs/externalOrder'
         payment_id:

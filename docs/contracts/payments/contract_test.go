@@ -296,6 +296,69 @@ func TestMethodDiscoveryContract(t *testing.T) {
 	validate(t, schema, response)
 }
 
+func TestSavedInstrumentContract(t *testing.T) {
+	c := load(t)
+	const owner = "00000001-0000-4000-8000-000000000001"
+	const id = "00000002-0000-4000-8000-000000000002"
+	const instruments = collection + "/instruments/"
+	for _, tc := range []struct {
+		name, grant string
+		body        object
+	}{
+		{"setup", "setup", object{"owner_id": owner, "currency": "EUR", "consent": true}},
+		{"confirm", "setup", object{"owner_id": owner, "setup_id": id}},
+		{"list", "read", object{"owner_id": owner}},
+		{"detach", "detach", object{"owner_id": owner, "saved_instrument_id": id}},
+	} {
+		path := instruments + tc.name
+		if at(t, c.api, "paths", path, "post")["x-required-permission"] != "payments.instruments."+tc.grant {
+			t.Fatal("missing instrument grant")
+		}
+		request := c.schema(t, "paths", path, "post", "requestBody", "content", "application/json", "schema")
+		validate(t, request, tc.body)
+		delete(tc.body, "owner_id")
+		if request.Validate(tc.body) == nil {
+			t.Error("owner omitted")
+		}
+		tc.body["owner_id"] = owner
+		tc.body["consent"] = false
+		if request.Validate(tc.body) == nil {
+			t.Error("accepted incorrect consent")
+		}
+	}
+	display := object{"saved_instrument_id": id, "brand": "visa", "last4": "4242", "exp_month": 2, "exp_year": 2040}
+	validate(t, c.response(t, instruments+"confirm", "post", 200), display)
+	list := c.response(t, instruments+"list", "post", 200)
+	items := object{"instruments": []any{display}}
+	validate(t, list, items)
+	display["payment_method"] = "pm_private"
+	if list.Validate(items) == nil {
+		t.Error("provider token in saved card list")
+	}
+	for _, route := range []string{methods, collection} {
+		request := c.schema(t, "paths", route, "post", "requestBody", "content", "application/json", "schema")
+		body := object{"amount_minor": 100, "currency": "EUR", "method_id": "card", "owner_id": owner, "saved_instrument_id": id}
+		if route == collection {
+			body["external_order_id"] = "example"
+			body["payment_id"] = owner
+			body["capture_mode"] = "manual"
+		}
+		validate(t, request, body)
+		for _, name := range []string{"saved_instrument_id", "owner_id"} {
+			original := body[name]
+			delete(body, name)
+			if request.Validate(body) == nil {
+				t.Error("accepted incomplete selection")
+			}
+			body[name] = original
+		}
+		body["instrument_token"] = "pm_private"
+		if request.Validate(body) == nil {
+			t.Error("accepted two instruments")
+		}
+	}
+}
+
 func TestContractRejectsMalformedPayloads(t *testing.T) {
 	c := load(t)
 	create := c.schema(t, "paths", collection, "post", "requestBody", "content", "application/json", "schema")
@@ -315,7 +378,7 @@ func TestContractRejectsMalformedPayloads(t *testing.T) {
 	if c.response(t, collection, "post", 402).Validate(success) == nil {
 		t.Error("successful response classified as decline")
 	}
-	for k, v := range (object{"instrument_token": "test", "client_secret": "test", "next_action": object{}, "application_id": nil, "payment_version": 0, "status": "failed", "capture_mode": "automatic"}) {
+	for k, v := range (object{"instrument_token": "test", "owner_id": "private", "saved_instrument_id": "private", "client_secret": "test", "next_action": object{}, "application_id": nil, "payment_version": 0, "status": "failed", "capture_mode": "automatic"}) {
 		event := examples(t, "card")[0].Event
 		at(t, event, "data")[k] = v
 		if c.v2.Validate(event) == nil {

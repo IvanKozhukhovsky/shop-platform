@@ -187,7 +187,15 @@ func (p *Policy) authorize(r *http.Request, pair Pair, permission string) (uuid.
 // Token returns only the current outbound credential. Receivers accept the
 // remaining credentials during a rolling rotation.
 func (p *Policy) Token(pair Pair, permission string) (string, bool) {
-	return p.token(pair, permission, uuid.Nil)
+	return p.token(pair, permission, uuid.Nil, "")
+}
+
+// TokenWith requires both capabilities on a single outbound credential.
+func (p *Policy) TokenWith(pair Pair, permission, extra string) (string, bool) {
+	if extra == "" {
+		return "", false
+	}
+	return p.token(pair, permission, uuid.Nil, extra)
 }
 
 // UserToken checks JWT subject membership and permission on the same grant.
@@ -195,13 +203,14 @@ func (p *Policy) UserToken(pair Pair, permission string, user uuid.UUID) (string
 	if user == uuid.Nil {
 		return "", false
 	}
-	return p.token(pair, permission, user)
+	return p.token(pair, permission, user, "")
 }
 
-func (p *Policy) token(pair Pair, permission string, user uuid.UUID) (string, bool) {
+func (p *Policy) token(pair Pair, permission string, user uuid.UUID, extra string) (string, bool) {
 	if p != nil {
 		for _, g := range p.grants {
-			if g.Pair == pair && slices.Contains(g.permissions, permission) && (user == uuid.Nil || slices.Contains(g.users, user)) {
+			if g.Pair == pair && slices.Contains(g.permissions, permission) && (user == uuid.Nil || slices.Contains(g.users, user)) &&
+				(extra == "" || slices.Contains(g.permissions, extra)) {
 				return g.tokens[0], true
 			}
 		}

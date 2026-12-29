@@ -141,6 +141,9 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 	if !pair.Valid() && (req.MethodID != "" || req.InstrumentToken != "" || req.ExpectedAmountMinor != nil || len(req.PaymentMethod) > 255) {
 		return nil, ErrInvalidOrder
 	}
+	if req.SavedInstrumentID != uuid.Nil && (!pair.Valid() || req.MethodID != "card" || req.InstrumentToken != "" || req.PaymentMethod != "") {
+		return nil, ErrInvalidOrder
+	}
 	if normalized.MethodID == "" {
 		normalized.MethodID = "card"
 	}
@@ -177,7 +180,7 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 	order := &Order{
 		Pair: pair, ID: uuid.New(), UserID: userID, Currency: normalized.Currency, CreatedAt: now, UpdatedAt: now,
 		MethodID: normalized.MethodID, CaptureMode: "manual",
-		orderState: orderState{Status: OrderStatusPending, paymentMethod: normalized.InstrumentToken},
+		orderState: orderState{Status: OrderStatusPending, paymentMethod: normalized.InstrumentToken, savedInstrumentID: normalized.SavedInstrumentID},
 	}
 	if err := s.priceBasket(ctx, order, req.Items); err != nil {
 		return nil, err
@@ -187,8 +190,7 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 		return nil, ErrInvalidOrder
 	}
 	if pair.Valid() {
-		result, err := s.methods(ctx, paymentv2.MethodQuery{AmountMinor: order.TotalCents, Currency: order.Currency,
-			MethodID: order.MethodID, InstrumentToken: order.paymentMethod})
+		result, err := s.methods(ctx, order.selection(order.MethodID, order.paymentMethod, order.savedInstrumentID))
 		if err != nil {
 			return nil, err
 		}

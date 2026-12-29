@@ -17,6 +17,9 @@ import (
 // delayed completions even if a webhook never arrives. The jobs use separate
 // tickers so a slow provider cannot block backlog monitoring.
 func (s *Service) Reconcile(ctx context.Context) {
+	if s.registry.connections != nil {
+		go s.periodic(ctx, 30*time.Second, s.revokeInstruments)
+	}
 	go s.periodic(ctx, 30*time.Second, s.collectBacklogMetrics)
 	go s.periodic(ctx, 10*time.Second, s.resumeOperations)
 	go s.periodic(ctx, 10*time.Second, s.processCompensations)

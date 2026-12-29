@@ -94,6 +94,7 @@ func validAmount(amount int, currency string) bool {
 func (s *Service) methods(ctx context.Context, pair scope.Pair, q paymentv2.MethodQuery) (paymentv2.Methods, error) {
 	response := paymentv2.Methods{Pair: pair, AmountMinor: q.AmountMinor, Currency: q.Currency, Methods: []paymentv2.Method{}}
 	if !pair.Valid() || !validAmount(q.AmountMinor, q.Currency) || !paymentv2.ValidInstrumentToken(q.InstrumentToken) ||
+		!validSelection(q.MethodID, q.OwnerID, q.SavedInstrumentID, q.InstrumentToken) ||
 		(q.MethodID == "" && q.InstrumentToken != "") || (q.MethodID != "" && !paymentv2.ValidMethodID(q.MethodID)) {
 		return response, errInvalidRequest
 	}
@@ -101,10 +102,15 @@ func (s *Service) methods(ctx context.Context, pair scope.Pair, q paymentv2.Meth
 		return response, err
 	}
 	for _, o := range s.registry.offers(pair, q.Currency, q.AmountMinor) {
-		if q.MethodID == "" || (q.MethodID == o.method.MethodID &&
-			o.connection.provider.ValidateInstrument(q.MethodID, o.method.CaptureMode, q.InstrumentToken)) {
-			response.Methods = append(response.Methods, o.method)
+		if q.MethodID != "" {
+			if q.MethodID != o.method.MethodID {
+				continue
+			}
+			if err := o.checkInstrument(ctx, s.repo.db, q.OwnerID, q.SavedInstrumentID, q.InstrumentToken); err != nil {
+				return response, err
+			}
 		}
+		response.Methods = append(response.Methods, o.method)
 	}
 	if q.MethodID != "" && len(response.Methods) != 1 {
 		return response, errInvalidRequest

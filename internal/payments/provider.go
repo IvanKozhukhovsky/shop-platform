@@ -53,6 +53,7 @@ type ProviderInput struct {
 	PaymentMethod     string
 	ProviderPaymentID string
 	legacyMethodForm  bool
+	customer          string // Resolved only by Payments for a saved instrument.
 }
 
 type ProviderAuthorizeInput = ProviderInput

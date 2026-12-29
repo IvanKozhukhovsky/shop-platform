@@ -145,14 +145,20 @@ func (h *scopedOrders) authorizeAndCall(w http.ResponseWriter, r *http.Request, 
 
 func decodeAttempt(w http.ResponseWriter, r *http.Request) io.Reader {
 	var input struct {
-		MethodID string `json:"method_id"`
-		Token    string `json:"instrument_token,omitempty"`
+		MethodID string    `json:"method_id"`
+		Token    string    `json:"instrument_token,omitempty"`
+		SavedID  uuid.UUID `json:"saved_instrument_id,omitzero"`
 	}
 	keys := r.Header.Values("Idempotency-Key")
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	if err != nil || !paymentv2.ValidSelectionJSON(data) {
+		return nil
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if len(keys) != 1 || !attemptKey.MatchString(keys[0]) || d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF ||
-		!paymentv2.ValidMethodID(input.MethodID) || !paymentv2.ValidInstrumentToken(input.Token) {
+		!paymentv2.ValidMethodID(input.MethodID) || !paymentv2.ValidInstrumentToken(input.Token) ||
+		(input.SavedID != uuid.Nil && (input.MethodID != "card" || input.Token != "")) {
 		return nil
 	}
 	raw, err := json.Marshal(input)

@@ -46,6 +46,22 @@
         <fieldset id="methods" aria-label="Способы оплаты"></fieldset>
         <button id="pay">Подтвердить заказ</button>
       </form>
+      <details id="cards" hidden>
+        <summary>Мои карты</summary>
+        <div id="saved"></div>
+        <form id="save" autocomplete="off">
+          <label><input type="checkbox" id="consent" required>
+            Согласен сохранить карту у платёжного провайдера для следующих покупок в этом магазине.
+            Каждую оплату подтверждаю сам. Карту можно удалить здесь в любое время.</label>
+          <button class="secondary">Добавить карту</button>
+        </form>
+        <div id="widget" hidden>
+          <div id="element"></div>
+          <button id="confirm-card">Подтвердить сохранение</button>
+          <button id="discard" class="secondary">Отмена</button>
+        </div>
+        <p id="card-status" role="status"></p>
+      </details>
       <div id="qr"></div>
       <div id="simulate" hidden>
         <span>Демо · ответ после сканирования</span>
