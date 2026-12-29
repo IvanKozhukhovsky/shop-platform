@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Проверка 3-D Secure · Stripe Sandbox</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>Stripe Sandbox <span>Тестовый режим</span></header>
+    <h1>Проверка 3-D Secure</h1>
+    <p>Проверка проходит на тестовой карте. Реальных списаний нет.</p>
+    <dl>
+      <div><dt>Сумма</dt><dd id="amount">—</dd></div>
+      <div><dt>Платёж</dt><dd id="payment">—</dd></div>
+      <div><dt>Заказ</dt><dd id="order">—</dd></div>
+    </dl>
+    <p id="message" role="status" aria-atomic="true">Проверяем статус заказа…</p>
+    <button type="button" hidden></button>
+  </main>
+</body>
+</html>

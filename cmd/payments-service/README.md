@@ -21,6 +21,7 @@ task svc:payments:run
 | `PAYMENT_MOCK_CONFIG` | JSON с вероятностями успеха. По умолчанию авторизация 0,85, списание 0,95, возврат 0,98. |
 | `PAYMENT_STRIPE_SECRET_KEY` | Серверный ключ Stripe. При его наличии адаптер Stripe подключается даже с `PAYMENT_PROVIDER=mock` для обслуживания прежних платежей. |
 | `PAYMENT_STRIPE_WEBHOOK_SECRET` | Секрет подписи вебхука. Обязателен вместе с серверным ключом при подключении Stripe. |
+| `PAYMENT_STRIPE_USE_SDK` | Укажите `true`, если следующие действия после подтверждения платежа выполняет клиентский SDK Stripe. По умолчанию `false`. |
 | `PAYMENT_STRIPE_RETURN_URL` | Необязательный HTTPS-адрес возврата покупателя. Без него адаптер отключает способы, требующие перенаправления. |
 | `PAYMENT_STRIPE_API_BASE` | Адрес тестового HTTP-сервера для локальных проверок. В production разрешён только `https://api.stripe.com`. |
 | `DATABASE_URL`, `KAFKA_BROKERS`, `KAFKA_TOPIC` | Подключение к PostgreSQL, адреса брокеров через запятую и топик публикации. Подписчики магазина ожидают `payments.events`. |
@@ -31,6 +32,8 @@ task svc:payments:run
 ## Stripe
 
 Для первых проверок используйте тестовые ключи. Клиентская интеграция передаёт идентификатор PaymentMethod вида `pm_…`. Номера карт и CVC в магазин не передаются. Адаптер создаёт PaymentIntent с ручным списанием, поэтому пригодны методы, поддерживающие этот сценарий.
+
+Если клиент использует Stripe.js или SDK Stripe для iOS или Android, включите `PAYMENT_STRIPE_USE_SDK=true`. При [создании PaymentIntent](https://docs.stripe.com/api/payment_intents/create#create_payment_intent-use_stripe_sdk) сервер отправит `confirm=true` и `use_stripe_sdk=true`. Для `requires_action` передайте `client_secret` в [stripe.handleNextAction](https://docs.stripe.com/js/payment_intents/handle_next_action) в браузере. Повторное подтверждение на сервере не требуется. Если клиент обрабатывает только перенаправления, оставьте `false` и задайте `PAYMENT_STRIPE_RETURN_URL`.
 
 Настройте в Stripe `POST https://<домен-gateway>/api/v1/payments/webhooks/stripe`. Сервис принимает следующие события.
 
@@ -75,6 +78,8 @@ ORDER BY created_at;
 Сопоставьте `operation_id` и `payment_id` с журналом провайдера, проверьте сумму, валюту и результат. До выяснения результата сохраните запись операции и исходный ключ. Новый ключ может привести к повторному списанию.
 
 ## Проверка
+
+Для сценариев с вебхуками и 3-D Secure используйте [изолированный стенд](../../tools/stripe-sandbox/README.md). Внешний тестовый аккаунт подключается только при явном выборе режима Stripe. Перед обновлением общей базы проверьте [незавершённые операции](../../infra/preflight/README.md).
 
 ```bash
 go test ./internal/payments ./internal/orders ./cmd/api-gateway

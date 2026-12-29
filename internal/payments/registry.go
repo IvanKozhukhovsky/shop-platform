@@ -37,6 +37,13 @@ func NewProviderRegistry() (*ProviderRegistry, error) {
 			return nil, fmt.Errorf("custom Stripe API base is disabled in production")
 		}
 		stripe := NewStripeProvider(secret, apiBase)
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_USE_SDK"))) {
+		case "true":
+			stripe.useSDK = true
+		case "", "false":
+		default:
+			return nil, fmt.Errorf("PAYMENT_STRIPE_USE_SDK must be true or false")
+		}
 		stripe.returnURL = strings.TrimSpace(os.Getenv("PAYMENT_STRIPE_RETURN_URL"))
 		if stripe.returnURL != "" {
 			u, err := url.Parse(stripe.returnURL)

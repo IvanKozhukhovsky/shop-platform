@@ -132,3 +132,10 @@ jobs:
 
       - name: Run integration tests
         run: go test -tags=integration -timeout 15m -v ./internal/...
+
+      - name: Verify checkout on an isolated stack with a local Stripe double
+        timeout-minutes: 8
+        run: |
+          node --test tools/stripe-sandbox/test_action.cjs
+          python3 -B -m unittest discover -s tools/stripe-sandbox
+          python3 -B tools/stripe-sandbox/run.py
