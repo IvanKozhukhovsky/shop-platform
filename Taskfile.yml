@@ -325,6 +325,13 @@ tasks:
     cmds:
       - go test -v -short ./...
 
+  test:stripe:
+    desc: Проверить оплату на изолированном стенде с имитатором Stripe
+    cmds:
+      - node --test tools/stripe-sandbox/test_action.cjs
+      - python3 -B -m unittest discover -s tools/stripe-sandbox
+      - python3 -B tools/stripe-sandbox/run.py
+
   test:integration:
     desc: Запустить интеграционные тесты (требует запущенной инфраструктуры)
     cmds:

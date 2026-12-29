@@ -21,6 +21,7 @@ type StripeProvider struct {
 	secretKey string
 	apiBase   string
 	returnURL string
+	useSDK    bool
 	client    *http.Client
 }
 
@@ -122,6 +123,9 @@ func (s *StripeProvider) Authorize(ctx context.Context, in *ProviderAuthorizeInp
 		"amount": {strconv.Itoa(in.AmountCents)}, "currency": {strings.ToLower(in.Currency)},
 		"capture_method": {"manual"}, "payment_method": {in.PaymentMethod}, "confirm": {"true"},
 		"metadata[internal_payment_id]": {in.InternalPaymentID.String()}, "metadata[order_id]": {in.OrderID.String()},
+	}
+	if s.useSDK {
+		form.Set("use_stripe_sdk", "true")
 	}
 	if s.returnURL != "" {
 		form.Set("return_url", s.returnURL)
