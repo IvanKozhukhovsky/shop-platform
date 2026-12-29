@@ -9,6 +9,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 // Reconcile replays interrupted POSTs under their original PSP key and checks
@@ -66,19 +68,42 @@ func (s *Service) resumeOperations(ctx context.Context) error {
 	return nil
 }
 
+// readStripe always uses the original connection, even after the default
+// routing changes. A response for another object must not select a payment.
+func (s *Service) readStripe(ctx context.Context, pair scope.Pair, id uuid.UUID, account, ref string, refund bool) (*stripeObject, error) {
+	provider, ok := s.registry.resolve(pair, id, account, ProviderStripe)
+	stripe, isStripe := provider.(*StripeProvider)
+	if !ok || !isStripe || ref == "" || ref == "." || ref == ".." {
+		return nil, errConnection
+	}
+	path := "/v1/payment_intents/"
+	if refund {
+		path = "/v1/refunds/"
+	}
+	obj, err := stripe.request(ctx, path+url.PathEscape(ref), nil, uuid.Nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if obj.ID != ref {
+		return nil, errStripeMismatch
+	}
+	return obj, nil
+}
+
 func (s *Service) checkPending(ctx context.Context) error {
-	prov, ok := s.registry.ByName(ProviderStripe)
-	if !ok {
-		return nil
+	legacy := s.registry.connections == nil
+	if legacy {
+		if _, ok := s.registry.ByName(ProviderStripe); !ok {
+			return nil
+		}
 	}
-	stripe, ok := prov.(*StripeProvider)
-	if !ok {
-		return nil
-	}
+	// An older replica must not claim a poll slot after credential rotation.
 	rows, err := s.repo.db.Query(ctx, `UPDATE payments.payments SET next_check_at=now()+interval '2 minutes'
-        WHERE id IN (SELECT id FROM payments.payments WHERE provider_name='stripe' AND next_check_at<=now()
+        WHERE id IN (SELECT id FROM payments.payments p WHERE provider_name='stripe' AND next_check_at<=now()
+        AND (($1 AND connection_id IS NULL) OR (NOT $1 AND EXISTS (
+            SELECT FROM payments.connections c WHERE c.id=p.connection_id AND c.revision=$2)))
         ORDER BY next_check_at LIMIT 20 FOR UPDATE SKIP LOCKED)
-        RETURNING `+paymentColumns)
+        RETURNING `+paymentColumns, legacy, s.registry.revision)
 	if err != nil {
 		return err
 	}
@@ -90,14 +115,21 @@ func (s *Service) checkPending(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		path := "/v1/payment_intents/" + url.PathEscape(p.TransactionID)
+		ref := p.TransactionID
 		isRefund := p.Status == PaymentStatusRefundPending
 		if isRefund {
-			path = "/v1/refunds/" + url.PathEscape(p.RefundID)
+			ref = p.RefundID
 		}
-		obj, err := stripe.request(ctx, path, nil, uuid.Nil, nil)
+		obj, err := s.readStripe(ctx, p.Pair, p.ConnectionID, p.AccountID, ref, isRefund)
+		if err == nil && isRefund && obj.PaymentIntent != p.TransactionID {
+			err = errStripeMismatch
+		}
 		if err == nil {
-			err = s.applyStripe(ctx, obj, isRefund)
+			if legacy {
+				err = s.applyStripe(ctx, obj, isRefund)
+			} else {
+				err = s.applyStripeFor(ctx, s.registry.connections[p.ConnectionID], obj, isRefund)
+			}
 		}
 		if err != nil {
 			s.logger.Warn("pending Stripe status", zap.String("payment_id", p.ID.String()), zap.Error(err))

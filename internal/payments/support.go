@@ -3,7 +3,6 @@ package payments
 import (
 	"context"
 	"errors"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +39,9 @@ type SupportReport struct {
 
 type observation struct {
 	SupportCase
+	pair                   scope.Pair
+	connectionID           uuid.UUID
+	accountID              string
 	intent, refundID, kind string
 	version                int64
 	code                   int
@@ -54,6 +56,7 @@ const pageSize = 8
 
 func (r *Repository) supportPage(ctx context.Context, pair scope.Pair, provider string, id, after uuid.UUID) ([]observation, error) {
 	rows, err := r.db.Query(ctx, `SELECT p.id,p.provider_name,p.status,p.amount_cents,p.currency,p.payment_version,
+        COALESCE(p.connection_id,$6::uuid),COALESCE(p.account_id,''),
         COALESCE(p.transaction_id,''),COALESCE(p.refund_id,''),COALESCE(k.operation_id,$6::uuid),
         COALESCE(k.operation,''),COALESCE(k.response_status,-1),
         COALESCE(k.lease_id IS NOT NULL AND k.retry_at>now(),false),
@@ -74,8 +77,9 @@ func (r *Repository) supportPage(ctx context.Context, pair scope.Pair, provider 
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (observation, error) {
-		var x observation
+		x := observation{pair: pair}
 		err := row.Scan(&x.PaymentID, &x.Provider, &x.LocalStatus, &x.AmountMinor, &x.Currency, &x.version,
+			&x.connectionID, &x.accountID,
 			&x.intent, &x.refundID, &x.OperationID, &x.kind, &x.code, &x.busy, &x.AgeSeconds, &x.PendingDelivery)
 		return x, err
 	})
@@ -137,32 +141,22 @@ func (s *Service) compareProvider(ctx context.Context, x *observation) string {
 	if x.Provider != ProviderStripe || x.intent == "" {
 		return "unknown"
 	}
-	provider, ok := s.registry.ByName(x.Provider)
-	if !ok {
-		return "unavailable"
-	}
-	stripe, ok := provider.(*StripeProvider)
-	if !ok {
-		return "unavailable"
-	}
 	isRefund := x.kind == refund || x.LocalStatus == PaymentStatusRefunded || x.LocalStatus == PaymentStatusRefundPending
 	x.ProviderReference = x.intent
-	path := "/v1/payment_intents/"
 	if isRefund {
 		// An ID left by a previous failed refund cannot prove a subsequent
 		// refund whose initial response was lost.
 		if x.refundID == "" || x.code == 0 {
 			return "unknown"
 		}
-		path = "/v1/refunds/"
 		x.ProviderReference = x.refundID
 	}
-	obj, err := stripe.request(ctx, path+url.PathEscape(x.ProviderReference), nil, uuid.Nil, nil)
+	obj, err := s.readStripe(ctx, x.pair, x.connectionID, x.accountID, x.ProviderReference, isRefund)
+	if errors.Is(err, errStripeMismatch) {
+		return "mismatch"
+	}
 	if err != nil {
 		return "unavailable"
-	}
-	if obj.ID != x.ProviderReference {
-		return "mismatch"
 	}
 	x.ObservedAmount = obj.Amount
 	if currency := strings.ToUpper(obj.Currency); currencyCode.MatchString(currency) {
@@ -255,7 +249,8 @@ func (x *observation) restore(ctx context.Context, tx pgx.Tx, pair scope.Pair) e
 		return err
 	}
 	if p.Version != x.version || p.Status != x.LocalStatus || p.AmountCents != x.AmountMinor || p.Currency != x.Currency ||
-		p.TransactionID != x.intent || p.RefundID != x.refundID || p.ProviderName != x.Provider {
+		p.TransactionID != x.intent || p.RefundID != x.refundID || p.ProviderName != x.Provider ||
+		p.ConnectionID != x.connectionID || p.AccountID != x.accountID {
 		return nil
 	}
 	if code == 202 {

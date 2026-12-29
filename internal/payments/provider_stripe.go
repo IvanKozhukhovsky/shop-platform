@@ -44,7 +44,11 @@ type stripeObject struct {
 	AmountCapturable int    `json:"amount_capturable"`
 	Currency         string `json:"currency"`
 	ClientSecret     string `json:"client_secret"`
-	NextAction       struct {
+	Metadata         struct {
+		InternalPaymentID string `json:"internal_payment_id"`
+		OrderID           string `json:"order_id"`
+	} `json:"metadata"`
+	NextAction struct {
 		Redirect struct {
 			URL string `json:"url"`
 		} `json:"redirect_to_url"`

@@ -26,6 +26,8 @@ const (
 // Payment represents a payment record
 type Payment struct {
 	scope.Pair
+	ConnectionID                           uuid.UUID
+	AccountID                              string
 	ExternalOrderID, MethodID, CaptureMode string
 	Version                                int64
 	LastOperationID                        uuid.UUID

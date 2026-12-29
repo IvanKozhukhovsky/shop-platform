@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 
@@ -176,7 +177,19 @@ func newRouter(cfg *gateway.Config, log *zap.Logger, serviceName string) http.Ha
 
 	// Payments verifies the signature over the original body. Payment commands
 	// are internal and must never be mounted on the public router.
-	r.Post("/api/v1/payments/webhooks/stripe", paymentsProxy.ServeHTTP)
+	if cfg.OrdersAccess != nil {
+		r.Post("/api/v2/payments/webhooks/stripe/{connection_id}", func(w http.ResponseWriter, r *http.Request) {
+			raw := chi.URLParam(r, "connection_id")
+			id, err := uuid.Parse(raw)
+			if err != nil || id == uuid.Nil || id.String() != raw {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			paymentsProxy.ServeHTTP(w, r)
+		})
+	} else {
+		r.Post("/api/v1/payments/webhooks/stripe", paymentsProxy.ServeHTTP)
+	}
 
 	// Protected routes (require JWT)
 	r.Group(func(r chi.Router) {

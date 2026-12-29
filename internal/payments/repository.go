@@ -98,12 +98,14 @@ const paymentColumns = `id, order_id, amount_cents, currency, status, provider_n
     COALESCE(transaction_id,''),COALESCE(payment_method,''),COALESCE(refund_id,''),
     COALESCE(refund_key_hash,''),created_at,updated_at,application_id,shop_id,
     COALESCE(external_order_id,''), method_id,capture_mode,payment_version,
-    COALESCE(last_operation_id,'00000000-0000-0000-0000-000000000000')`
+    COALESCE(last_operation_id,'00000000-0000-0000-0000-000000000000'),
+    COALESCE(connection_id,'00000000-0000-0000-0000-000000000000'), COALESCE(account_id,'')`
 
 func scanPayment(row pgx.Row) (*Payment, error) {
 	var p Payment
 	err := row.Scan(&p.ID, &p.OrderID, &p.AmountCents, &p.Currency, &p.Status, &p.ProviderName,
-		&p.TransactionID, &p.PaymentMethod, &p.RefundID, &p.RefundKeyHash, &p.CreatedAt, &p.UpdatedAt, &p.ApplicationID, &p.ShopID, &p.ExternalOrderID, &p.MethodID, &p.CaptureMode, &p.Version, &p.LastOperationID)
+		&p.TransactionID, &p.PaymentMethod, &p.RefundID, &p.RefundKeyHash, &p.CreatedAt, &p.UpdatedAt, &p.ApplicationID, &p.ShopID, &p.ExternalOrderID, &p.MethodID, &p.CaptureMode, &p.Version, &p.LastOperationID,
+		&p.ConnectionID, &p.AccountID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrPaymentNotFound
 	}

@@ -120,7 +120,7 @@ func (s *Service) run(ctx context.Context, op *operation) (err error) {
 		}
 	}()
 	p := op.Payment
-	prov, ok := s.registry.ByName(p.ProviderName)
+	prov, ok := s.registry.resolve(p.Pair, p.ConnectionID, p.AccountID, p.ProviderName)
 	if !ok {
 		return fmt.Errorf("no registered payment provider %q", p.ProviderName)
 	}

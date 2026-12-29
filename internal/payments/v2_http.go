@@ -20,10 +20,14 @@ import (
 
 var visibleKey = regexp.MustCompile(`^[!-~]{1,255}$`)
 
-// RegisterScopedRoutes replaces the legacy command routes. Only the signed PSP
-// webhook retains its original URL. A buyer JWT is not a service credential.
+// RegisterScopedRoutes replaces the legacy command routes. A connection
+// manifest also replaces the shared Stripe endpoint and signing key.
 func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
-	r.Post("/api/v1/payments/webhooks/stripe", h.stripeWebhook)
+	if h.service != nil && h.service.registry != nil && h.service.registry.connections != nil {
+		r.Post("/api/v2/payments/webhooks/stripe/{connection_id}", h.connectionWebhook)
+	} else {
+		r.Post("/api/v1/payments/webhooks/stripe", h.stripeWebhook)
+	}
 	const base = scope.Prefix + "/payments"
 	r.Post(base, h.scoped(policy, "create"))
 	r.Get(base+"/{payment_id}", h.scoped(policy, "read"))

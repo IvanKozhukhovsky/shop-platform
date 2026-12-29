@@ -13,7 +13,7 @@
 
 ### Публичные маршруты без JWT
 - `/auth/*` → auth-service (8081)
-- `POST /api/v1/payments/webhooks/stripe` → payments-service (8085). Подпись Stripe проверяет сервис платежей по исходному телу запроса.
+- `POST /api/v1/payments/webhooks/stripe` в v1 и `POST /api/v2/payments/webhooks/stripe/{connection_id}` в v2 → payments-service (8085). Подпись проверяется по исходному телу запроса с ключом [соответствующего подключения](../../docs/PAYMENT_CONNECTIONS.md).
 
 ### Защищённые маршруты с JWT
 - `/catalog/*`, `/api/v1/products/*` → catalog-service (8082)
