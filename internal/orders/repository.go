@@ -114,9 +114,9 @@ func (r *Repository) CreateOrderWithOutbox(ctx context.Context, order *Order, fi
 		// Insert order items
 		for _, item := range order.Items {
 			_, err := tx.Exec(ctx,
-				`INSERT INTO order_items (order_id, product_id, qty, price_cents)
-				 VALUES ($1, $2, $3, $4)`,
-				item.OrderID, item.ProductID, item.Qty, item.PriceCents,
+				`INSERT INTO order_items (order_id, product_id, qty, price_cents, currency)
+				 VALUES ($1, $2, $3, $4, $5)`,
+				item.OrderID, item.ProductID, item.Qty, item.PriceCents, item.Currency,
 			)
 			if err != nil {
 				return err
@@ -212,7 +212,7 @@ func (r *Repository) matchesItems(ctx context.Context, id uuid.UUID, items []Ord
 func (r *Repository) items(ctx context.Context, orderID uuid.UUID) ([]OrderItem, error) {
 	pair := scope.FromContext(ctx)
 	rows, err := r.pool.Query(ctx,
-		`SELECT i.order_id, i.product_id, i.qty, i.price_cents
+		`SELECT i.order_id, i.product_id, i.qty, i.price_cents, i.currency
          FROM order_items i JOIN orders o ON o.id=i.order_id
          WHERE i.order_id=$1 AND o.application_id=$2 AND o.shop_id=$3`,
 		orderID, pair.ApplicationID, pair.ShopID,
@@ -225,7 +225,7 @@ func (r *Repository) items(ctx context.Context, orderID uuid.UUID) ([]OrderItem,
 	var items []OrderItem
 	for rows.Next() {
 		var item OrderItem
-		if err := rows.Scan(&item.OrderID, &item.ProductID, &item.Qty, &item.PriceCents); err != nil {
+		if err := rows.Scan(&item.OrderID, &item.ProductID, &item.Qty, &item.PriceCents, &item.Currency); err != nil {
 			return nil, err
 		}
 		items = append(items, item)

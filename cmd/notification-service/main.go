@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -15,7 +14,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
@@ -47,6 +45,18 @@ func main() {
 	defer common.SyncZapLogger(log)
 
 	log.Info("starting notification-service", zap.String("port", cfg.Port))
+	recipients, err := notification.LoadRecipients(os.Getenv("NOTIFICATION_RECIPIENTS_FILE"))
+	if err != nil {
+		log.Fatal("invalid notification configuration", zap.Error(err))
+	}
+	if recipients != nil {
+		if len(cfg.WebhookURLs) > 0 {
+			log.Fatal("WEBHOOK_URLS cannot be used with NOTIFICATION_RECIPIENTS_FILE")
+		}
+		if err := kafka.RequireMTLS(); err != nil {
+			log.Fatal("invalid scoped Kafka configuration", zap.Error(err))
+		}
+	}
 
 	// Setup OpenTelemetry
 	otelEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -91,7 +101,12 @@ func main() {
 	repo := notification.NewRepository(pool, log)
 	metrics := notification.NewMetrics()
 	service := notification.NewService(repo, log, metrics, cfg.WebhookURLs)
-	handler := notification.NewHandler(service, log)
+	if recipients != nil {
+		service = notification.NewScopedService(repo, log, metrics, recipients)
+	}
+	if err := service.ValidateScopes(context.Background()); err != nil {
+		log.Fatal("invalid notification scopes", zap.Error(err))
+	}
 
 	// Kafka consumer
 	consumer, err := kafka.NewConsumer(cfg.KafkaBrokers, cfg.KafkaGroupID, log)
@@ -109,30 +124,7 @@ func main() {
 
 	topics := []string{"orders.events"}
 
-	// Оборачиваем функцию-обработчик в ConsumerGroupHandler
-	eventHandler := func(ctx context.Context, event *kafka.Event) error {
-		switch event.EventType {
-		case "order.confirmed", "order.failed", "order.cancelled":
-		default:
-			return nil
-		}
-
-		var payload map[string]interface{}
-		if err := json.Unmarshal(event.Data, &payload); err != nil {
-			log.Error("failed to unmarshal event data", zap.Error(err))
-			return err
-		}
-
-		aggregateID, err := uuid.Parse(event.AggregateID)
-		if err != nil {
-			log.Error("failed to parse aggregate_id", zap.Error(err), zap.String("aggregate_id", event.AggregateID))
-			return err
-		}
-
-		return service.ProcessOrderEvent(ctx, event.EventType, event.EventID, aggregateID, payload)
-	}
-
-	consumerHandler := kafka.NewConsumerGroupHandler(eventHandler, log)
+	consumerHandler := kafka.NewConsumerGroupHandler(service.HandleEvent, log)
 
 	if err := consumer.Consume(ctx, topics, consumerHandler); err != nil {
 		log.Fatal("failed to start consumer", zap.Error(err))
@@ -201,7 +193,9 @@ func main() {
 		}
 	})
 
-	handler.RegisterRoutes(r)
+	if recipients == nil {
+		notification.NewHandler(service, log).RegisterRoutes(r)
+	}
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

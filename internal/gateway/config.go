@@ -14,6 +14,9 @@ type Config struct {
 	JWTSecret          string
 	OrdersServiceToken string
 	OrdersAccess       *scope.Policy
+	CatalogAccess      *scope.Policy
+	InventoryAccess    *scope.Policy
+	ReportingAccess    *scope.Policy
 	LogLevel           string
 	RateLimitRPS       int
 	RateLimitBurst     int
@@ -46,7 +49,7 @@ const (
 )
 
 func LoadConfig() *Config {
-	env := os.Getenv("ENV")
+	env := strings.ToLower(strings.TrimSpace(os.Getenv("ENV")))
 	if env == "" {
 		env = "development"
 	}
@@ -62,21 +65,23 @@ func LoadConfig() *Config {
 	}
 
 	ordersToken := strings.TrimSpace(os.Getenv("ORDERS_SERVICE_TOKEN"))
-	ordersURL := getEnvOrDefault("ORDERS_SERVICE_URL", defaultOrdersEndpoint)
-	access, err := scope.Load(os.Getenv("GATEWAY_ORDERS_ACCESS_FILE"))
-	if err != nil {
-		panic(err)
+	services := ServiceEndpoints{
+		Auth:          getEnvOrDefault("AUTH_SERVICE_URL", defaultAuthEndpoint),
+		Catalog:       getEnvOrDefault("CATALOG_SERVICE_URL", defaultCatalogEndpoint),
+		Inventory:     getEnvOrDefault("INVENTORY_SERVICE_URL", defaultInventoryEndpoint),
+		Orders:        getEnvOrDefault("ORDERS_SERVICE_URL", defaultOrdersEndpoint),
+		Payments:      getEnvOrDefault("PAYMENTS_SERVICE_URL", defaultPaymentsEndpoint),
+		Notifications: getEnvOrDefault("NOTIFICATION_SERVICE_URL", defaultNotificationsEndpoint),
+		Reporting:     getEnvOrDefault("REPORTING_SERVICE_URL", defaultReportingEndpoint),
 	}
+	access := loadUserPolicy(env, "GATEWAY_ORDERS_ACCESS_FILE", services.Orders)
+	catalog := loadUserPolicy(env, "GATEWAY_CATALOG_ACCESS_FILE", services.Catalog)
+	inventory := loadUserPolicy(env, "GATEWAY_INVENTORY_ACCESS_FILE", services.Inventory)
+	reporting := loadUserPolicy(env, "GATEWAY_REPORTING_ACCESS_FILE", services.Reporting)
 	if access != nil {
-		if err := access.RequireUsers(); err != nil {
-			panic(err)
-		}
 		ordersToken = ""
-		endpoint, err := url.Parse(ordersURL)
-		if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.RawQuery != "" ||
-			endpoint.Fragment != "" || (endpoint.Scheme != "https" && (endpoint.Scheme != "http" || env == "production")) {
-			panic("invalid scoped ORDERS_SERVICE_URL, production requires HTTPS")
-		}
+	} else if catalog != nil || inventory != nil || reporting != nil {
+		panic("scoped services require GATEWAY_ORDERS_ACCESS_FILE")
 	}
 
 	// Validate secrets in production
@@ -116,16 +121,28 @@ func LoadConfig() *Config {
 		LogLevel:           logLevel,
 		RateLimitRPS:       rateLimitRPS,
 		RateLimitBurst:     rateLimitBurst,
-		Services: ServiceEndpoints{
-			Auth:          getEnvOrDefault("AUTH_SERVICE_URL", defaultAuthEndpoint),
-			Catalog:       getEnvOrDefault("CATALOG_SERVICE_URL", defaultCatalogEndpoint),
-			Inventory:     getEnvOrDefault("INVENTORY_SERVICE_URL", defaultInventoryEndpoint),
-			Orders:        ordersURL,
-			Payments:      getEnvOrDefault("PAYMENTS_SERVICE_URL", defaultPaymentsEndpoint),
-			Notifications: getEnvOrDefault("NOTIFICATION_SERVICE_URL", defaultNotificationsEndpoint),
-			Reporting:     getEnvOrDefault("REPORTING_SERVICE_URL", defaultReportingEndpoint),
-		},
+		CatalogAccess:      catalog, InventoryAccess: inventory, ReportingAccess: reporting,
+		Services: services,
 	}
+}
+
+func loadUserPolicy(env, name, target string) *scope.Policy {
+	access, err := scope.Load(os.Getenv(name))
+	if err != nil {
+		panic(err)
+	}
+	if access == nil {
+		return nil
+	}
+	if err := access.RequireUsers(); err != nil {
+		panic(err)
+	}
+	endpoint, err := url.Parse(target)
+	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.RawQuery != "" ||
+		endpoint.Fragment != "" || (endpoint.Scheme != "https" && (endpoint.Scheme != "http" || env == "production")) {
+		panic("invalid scoped service endpoint, production requires HTTPS")
+	}
+	return access
 }
 
 func getEnvOrDefault(key, defaultValue string) string {

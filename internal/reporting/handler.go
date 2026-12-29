@@ -9,6 +9,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/scope"
 )
 
 // Handler handles HTTP requests for reporting service
@@ -42,6 +44,11 @@ func (h *Handler) currency(r *http.Request) string {
 func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/api/v1/reports/sales", h.GetSalesReport)
 	r.Get("/api/v1/reports/orders/by-status", h.GetOrdersByStatus)
+}
+
+func (h *Handler) RegisterScopedRoutes(r chi.Router, p *scope.Policy) {
+	r.Get(scope.Prefix+"/reports/sales", scope.Guard(p, "reports.read", h.GetSalesReport))
+	r.Get(scope.Prefix+"/reports/orders/by-status", scope.Guard(p, "reports.read", h.GetOrdersByStatus))
 }
 
 // GetSalesReport handles GET /api/v1/reports/sales

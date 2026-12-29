@@ -4,11 +4,13 @@ package checkout_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"shop-platform/internal/auth"
+	storecatalog "shop-platform/internal/catalog"
 	"shop-platform/internal/common/kafka"
 	"shop-platform/internal/common/paymentv2"
 	"shop-platform/internal/common/scope"
@@ -25,8 +28,11 @@ import (
 	"shop-platform/internal/inventory"
 	"shop-platform/internal/orders"
 	"shop-platform/internal/payments"
+	"shop-platform/internal/reporting"
 	"shop-platform/internal/testutil"
 )
+
+var catalogMetrics = sync.OnceValue(storecatalog.NewMetrics)
 
 // The same buyer uses the same checkout key and basket in two shops. A second
 // buyer is admitted to just one shop and must not see the first buyer's orders.
@@ -34,7 +40,7 @@ import (
 // of the Kafka transport.
 func TestScopedCheckout(t *testing.T) {
 	ctx, log := t.Context(), zaptest.NewLogger(t)
-	pool := testutil.Postgres(t, "orders", "payments", "inventory")
+	pool := testutil.Postgres(t, "orders", "payments", "inventory", "catalog", "reporting")
 	t.Setenv("ENV", "test")
 	t.Setenv("PAYMENT_PROVIDER", "mock")
 	t.Setenv("PAYMENT_STRIPE_SECRET_KEY", "")
@@ -43,13 +49,17 @@ func TestScopedCheckout(t *testing.T) {
 	a := scope.Pair{ApplicationID: uuid.New(), ShopID: uuid.New()}
 	b := scope.Pair{ApplicationID: a.ApplicationID, ShopID: uuid.New()}
 	buyer, other := uuid.New(), uuid.New()
-	policy := func(users bool, permissions ...string) *scope.Policy {
+	staff := map[scope.Pair]uuid.UUID{a: uuid.New(), b: uuid.New()}
+	policy := func(users string, permissions ...string) *scope.Policy {
 		t.Helper()
 		var grants []map[string]any
 		for _, p := range []scope.Pair{a, b} {
 			g := map[string]any{"application_id": p.ApplicationID, "shop_id": p.ShopID,
 				"tokens": []string{uuid.NewString()}, "permissions": permissions}
-			if users {
+			switch users {
+			case "staff":
+				g["users"] = []uuid.UUID{staff[p]}
+			case "buyer":
 				g["users"] = []uuid.UUID{buyer}
 				if p == b {
 					g["users"] = []uuid.UUID{buyer, other}
@@ -71,8 +81,8 @@ func TestScopedCheckout(t *testing.T) {
 		}
 		return p
 	}
-	orderAccess := policy(true, "orders.create", "orders.read", "orders.cancel")
-	paymentAccess := policy(false, "payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund")
+	orderAccess := policy("buyer", "orders.create", "orders.read", "orders.cancel")
+	paymentAccess := policy("service", "payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund")
 
 	registry, err := payments.NewProviderRegistry()
 	if err != nil {
@@ -88,8 +98,29 @@ func TestScopedCheckout(t *testing.T) {
 	}))
 	defer paymentServer.Close()
 
+	catalogAccess := policy("staff", "catalog.write", "catalog.read")
+	inventoryAccess := policy("staff", "inventory.adjust", "inventory.reserve")
+	cm := catalogMetrics()
+	catRoutes := chi.NewRouter()
+	cat := storecatalog.NewService(storecatalog.NewRepository(pool, log), log, cm)
+	storecatalog.NewHandler(cat, log, cm).RegisterScopedRoutes(catRoutes, catalogAccess)
+	catServer := httptest.NewServer(catRoutes)
+	defer catServer.Close()
+	stockRepo := inventory.NewScopedRepository(pool, log, inventoryAccess.Pairs())
+	stock := inventory.NewService(stockRepo, log, inventoryMetrics(), nil)
+	invRoutes := chi.NewRouter()
+	inventory.NewHandler(stock, log).RegisterScopedRoutes(invRoutes, inventoryAccess)
+	invServer := httptest.NewServer(invRoutes)
+	defer invServer.Close()
+	reportAccess := policy("staff", "reports.read")
+	reports := reporting.NewService(reporting.NewScopedRepository(pool, log, reportAccess.Pairs()), log)
+	reportRoutes := chi.NewRouter()
+	reporting.NewHandler(reports, log).RegisterScopedRoutes(reportRoutes, reportAccess)
+	reportServer := httptest.NewServer(reportRoutes)
+	defer reportServer.Close()
+
 	orderRepo := orders.NewScopedRepository(pool, log, orderAccess.Pairs())
-	svc := orders.NewService(orderRepo, log, orderMetrics(), orders.NewScopedPaymentClient(paymentServer.URL, paymentAccess, log), catalog{}, "USD")
+	svc := orders.NewService(orderRepo, log, orderMetrics(), orders.NewScopedPaymentClient(paymentServer.URL, paymentAccess, log), orders.NewScopedCatalogClient(catServer.URL, catalogAccess, log), "USD")
 	orderRoutes := chi.NewRouter()
 	orders.NewHandler(svc, log, orderMetrics()).RegisterScopedRoutes(orderRoutes, orderAccess)
 	orderServer := httptest.NewServer(orderRoutes)
@@ -101,10 +132,50 @@ func TestScopedCheckout(t *testing.T) {
 	router.Use(gateway.NewJWTValidator(jwtSecret, log).Middleware())
 	gateway.RegisterScopedOrders(router, &gateway.Config{OrdersAccess: orderAccess, Services: gateway.ServiceEndpoints{Orders: orderServer.URL}}, log)
 
-	product := uuid.New()
-	stock := inventory.NewService(inventory.NewRepository(pool, log), log, inventoryMetrics(), nil)
-	if _, err := stock.AdjustStock(ctx, &inventory.AdjustStockRequest{ProductID: product, Delta: 4}, "", "trace"); err != nil {
-		t.Fatal(err)
+	gateway.RegisterScopedStore(router, &gateway.Config{CatalogAccess: catalogAccess, InventoryAccess: inventoryAccess, ReportingAccess: reportAccess,
+		Services: gateway.ServiceEndpoints{Catalog: catServer.URL, Inventory: invServer.URL, Reporting: reportServer.URL}}, log)
+	storeRequest := func(user uuid.UUID, pair scope.Pair, method, path, body string, want int) []byte {
+		t.Helper()
+		// Even a self-declared admin cannot acquire another store's grant.
+		token, err := jwt.GenerateAccessToken(user, "admin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequestWithContext(ctx, method, pair.Path()+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-User-ID", staff[pair].String())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "same-stock")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s HTTP %d want %d", method, path, rec.Code, want)
+		}
+		return rec.Body.Bytes()
+	}
+	products := map[scope.Pair]uuid.UUID{}
+	prices := map[scope.Pair]int{a: 1250, b: 3300}
+	currencies := map[scope.Pair]string{a: "EUR", b: "SGD"}
+	quantities := map[scope.Pair]int{a: 4, b: 9}
+	for _, pair := range []scope.Pair{a, b} {
+		offer := fmt.Sprintf(`{"sku":"shared-sku","name":"Tea","enabled":true,"price_cents":%d,"currency":"%s"}`, prices[pair], currencies[pair])
+		storeRequest(buyer, pair, "POST", "/products", offer, 403)
+		var product storecatalog.ProductResponse
+		if err := json.Unmarshal(storeRequest(staff[pair], pair, "POST", "/products", offer, 201), &product); err != nil || product.ID == uuid.Nil {
+			t.Fatal("create offer", err)
+		}
+		products[pair] = product.ID
+		adjust := fmt.Sprintf(`{"product_id":"%s","delta":%d}`, product.ID, quantities[pair])
+		storeRequest(buyer, pair, "POST", "/stocks/adjust", adjust, 403)
+		storeRequest(staff[pair], pair, "POST", "/stocks/adjust", adjust, 200)
+		storeRequest(buyer, pair, "PUT", "/products/"+product.ID.String(), `{"price_cents":1}`, 403)
+	}
+	storeRequest(staff[a], b, "PUT", "/products/"+products[b].String(), `{"price_cents":1}`, 403)
+	badBasket := fmt.Sprintf(`{"currency":"EUR","payment_method":"pm_card_visa","items":[{"product_id":"%s","qty":1},{"product_id":"%s","qty":1}]}`, products[a], products[b])
+	storeRequest(buyer, a, "POST", "/orders", badBasket, 400)
+	var count int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM orders.outbox").Scan(&count); err != nil || count != 0 {
+		t.Fatal("mixed basket reached reservation", err)
 	}
 	request := func(user uuid.UUID, pair scope.Pair, method, suffix string, expected int) orders.OrderResponse {
 		t.Helper()
@@ -114,7 +185,7 @@ func TestScopedCheckout(t *testing.T) {
 		}
 		body := ""
 		if method == "POST" && suffix == "" {
-			body = `{"currency":"USD","payment_method":"pm_card_visa","items":[{"product_id":"` + product.String() + `","qty":2}]}`
+			body = fmt.Sprintf(`{"currency":"%s","payment_method":"pm_card_visa","items":[{"product_id":"%s","qty":2}]}`, currencies[pair], products[pair])
 		}
 		req := httptest.NewRequestWithContext(ctx, method, pair.Path()+"/orders"+suffix, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -141,23 +212,46 @@ func TestScopedCheckout(t *testing.T) {
 		return o
 	}
 
+	deliver := func(o orders.OrderResponse, kind string) {
+		t.Helper()
+		e := kafka.Event{Topic: "orders.events", SchemaVersion: 1, AggregateID: o.ID.String(), EventType: kind}
+		err := pool.QueryRow(ctx, `SELECT event_id::text,created_at,payload FROM orders.outbox
+        WHERE application_id=$1 AND shop_id=$2 AND payload->>'order_id'=$3 AND event_type=$4`, o.ApplicationID, o.ShopID, o.ID.String(), kind).Scan(&e.EventID, &e.OccurredAt, &e.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := stock.HandleOrderEvent(ctx, &e); err != nil {
+				t.Fatal(err)
+			}
+			if err := reports.HandleEvent(ctx, &e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	verifyStore := func(pair scope.Pair, sold int, remaining int) {
+		t.Helper()
+		scoped := scope.WithContext(ctx, pair)
+		item, err := stockRepo.GetStock(scoped, products[pair])
+		if err != nil || item.Qty != remaining {
+			t.Fatalf("inventory %v want %d err=%v", item, remaining, err)
+		}
+		now := time.Now().UTC()
+		path := fmt.Sprintf("/reports/sales?currency=%s&from=%s&to=%s", currencies[pair], now.Add(-24*time.Hour).Format(time.DateOnly), now.Add(24*time.Hour).Format(time.DateOnly))
+		storeRequest(buyer, pair, "GET", path, "", 403)
+		var report reporting.SalesReportResponse
+		err = json.Unmarshal(storeRequest(staff[pair], pair, "GET", path, "", 200), &report)
+		if err != nil || report.TotalAmount != int64(sold*prices[pair]*2) || report.TotalOrders != sold || report.Currency != currencies[pair] {
+			t.Fatalf("wrong sales %v err=%v", report, err)
+		}
+	}
 	buy := func(pair scope.Pair) orders.OrderResponse {
 		t.Helper()
 		o := request(buyer, pair, "POST", "", 201)
 		if repeated := request(buyer, pair, "POST", "", 201); repeated.ID != o.ID {
 			t.Fatal("duplicate checkout")
 		}
-		var data inventory.OrderCreatedEventData
-		if err := pool.QueryRow(ctx, `SELECT payload FROM orders.outbox WHERE event_type='order.created'
-			AND application_id=$1 AND shop_id=$2 AND payload->>'order_id'=$3`, pair.ApplicationID, pair.ShopID, o.ID.String()).Scan(&data); err != nil {
-			t.Fatal(err)
-		}
-		if data.Pair != pair {
-			t.Fatal("lost inventory scope")
-		}
-		if err := stock.HandleOrderCreated(ctx, &data, "trace"); err != nil {
-			t.Fatal(err)
-		}
+		deliver(o, "order.created")
 		var reserved kafka.Event
 		if err := pool.QueryRow(ctx, `SELECT payload FROM inventory.outbox WHERE event_type='inventory.reserved' AND aggregate_id=$1`, o.ID).Scan(&reserved); err != nil {
 			t.Fatal(err)
@@ -169,9 +263,11 @@ func TestScopedCheckout(t *testing.T) {
 			}
 		}
 		paid := request(buyer, pair, "GET", "/"+o.ID.String(), 200)
-		if paid.Status != "confirmed" || paid.PaymentStatus != "captured" || paid.TotalCents != 2500 || paid.LatestPaymentID == uuid.Nil {
+		if paid.Status != "confirmed" || paid.PaymentStatus != "captured" || paid.TotalCents != 2*prices[pair] || paid.Currency != currencies[pair] || paid.LatestPaymentID == uuid.Nil {
 			t.Fatalf("unexpected settlement %s/%s", paid.Status, paid.PaymentStatus)
 		}
+		deliver(paid, "order.confirmed")
+		verifyStore(pair, 1, quantities[pair]-2)
 		return paid
 	}
 	first, second := buy(a), buy(b)
@@ -231,7 +327,15 @@ func TestScopedCheckout(t *testing.T) {
 	if paymentCalls.Load() != 4 {
 		t.Fatal("foreign request reached Payments")
 	}
+	storeRequest(staff[a], a, "PUT", "/products/"+products[a].String(), `{"price_cents":2100}`, 200)
+	snapshot := request(buyer, a, "GET", ownA, 200)
+	if len(snapshot.Items) != 1 || snapshot.Items[0].PriceCents != prices[a] || snapshot.Items[0].Currency != currencies[a] {
+		t.Fatal("order lost its original offer")
+	}
 	request(buyer, a, "POST", ownA+"/cancel", 204)
+	deliver(first, "order.cancelled")
+	verifyStore(a, 0, quantities[a])
+	verifyStore(b, 1, quantities[b]-2)
 	if got := request(buyer, a, "GET", ownA, 200); got.Status != "cancelled" || got.PaymentStatus != "refunded" {
 		t.Fatal("missing refund")
 	}

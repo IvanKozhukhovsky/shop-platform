@@ -2,11 +2,15 @@ package inventory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"shop-platform/internal/common/kafka"
+	"shop-platform/internal/common/scope"
 )
 
 type Service struct {
@@ -63,7 +67,37 @@ func (s *Service) ReleaseReservation(ctx context.Context, id uuid.UUID, traceID 
 	return nil
 }
 
+// Only the Orders topic can drive automatic reservations or release them.
+// Validate the same scope and order identity for cancellations as for creation.
+func (s *Service) HandleOrderEvent(ctx context.Context, event *kafka.Event) error {
+	switch event.EventType {
+	case "order.created", "order.cancelled", "order.failed":
+	default:
+		return nil
+	}
+	p, err := scope.OrderEventPair(event.Topic, event.SchemaVersion, event.AggregateID, event.Data, s.repo.pairs)
+	if err != nil {
+		return err
+	}
+	var data OrderCreatedEventData
+	if err := json.Unmarshal(event.Data, &data); err != nil {
+		return err
+	}
+	trace := event.TraceID
+	if trace == "" {
+		trace = event.EventID
+	}
+	ctx = scope.WithContext(ctx, p)
+	if event.EventType == "order.created" {
+		return s.HandleOrderCreated(ctx, &data, trace)
+	}
+	return s.HandleOrderTerminal(ctx, data.OrderID, event.EventType, trace)
+}
+
 func (s *Service) HandleOrderTerminal(ctx context.Context, orderID uuid.UUID, sourceEvent, traceID string) error {
+	if orderID == uuid.Nil || (sourceEvent != "order.cancelled" && sourceEvent != "order.failed") {
+		return ErrInvalidQuantity
+	}
 	return s.repo.ReleaseReservationsByOrderID(ctx, orderID, sourceEvent, traceID)
 }
 
@@ -71,7 +105,11 @@ func (s *Service) HandleOrderCreated(ctx context.Context, eventData *OrderCreate
 	if (eventData.ApplicationID == uuid.Nil) != (eventData.ShopID == uuid.Nil) {
 		return errors.New("incomplete order scope")
 	}
-	req := &CreateReservationRequest{pair: eventData.Pair, OrderID: eventData.OrderID, Items: eventData.Items}
+	if p := scope.FromContext(ctx); p.Valid() && p != eventData.Pair {
+		return errScope
+	}
+	ctx = scope.WithContext(ctx, eventData.Pair)
+	req := &CreateReservationRequest{OrderID: eventData.OrderID, Items: eventData.Items}
 	_, err := s.reserve(ctx, ordersReservation, req, "", traceID)
 	if errors.Is(err, ErrInsufficientStock) || errors.Is(err, ErrOrderReleased) {
 		// A durable rejection or a cancellation was already recorded. Only
