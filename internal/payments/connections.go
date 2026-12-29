@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"shop-platform/internal/common/scope"
+	"shop-platform/internal/qrsim"
 )
 
 var errConnection = errors.New("invalid or unavailable payment connection")
@@ -83,6 +84,7 @@ type connectionInfo struct {
 
 type connectionConfig struct {
 	connectionInfo
+	SimulatorURL string   `json:"simulator_url,omitempty"`
 	KeyFile      string   `json:"key_file,omitempty"`
 	WebhookFiles []string `json:"webhook_files,omitempty"`
 }
@@ -183,6 +185,13 @@ func (m *manifest) validate(pairs []scope.Pair) error {
 			return errConnection
 		}
 		accounts[k], seen[c.ID] = true, true
+		if c.Provider == ProviderQRSimulator {
+			if c.Mode != "test" || c.Adopt || !qrsim.LocalURL(c.SimulatorURL, "") {
+				return errConnection
+			}
+		} else if c.SimulatorURL != "" {
+			return errConnection
+		}
 		if c.Enabled {
 			if v := modes[c.Pair]; v != "" && v != c.Mode {
 				return errConnection
@@ -205,7 +214,8 @@ func (m *manifest) validate(pairs []scope.Pair) error {
 			for _, currency := range cap.Currencies {
 				// A buyer selects a method, not a capture mode or account.
 				key := route{c.Pair, cap.Method, currency}
-				if !currencyCode.MatchString(currency) || (c.Enabled && active[key]) {
+				if !currencyCode.MatchString(currency) || (c.Enabled && active[key]) ||
+					(c.Provider == ProviderQRSimulator && currency != "SGD" && currency != "EUR") {
 					return errConnection
 				}
 				if c.Enabled {
@@ -236,6 +246,28 @@ func loadConnections(ctx context.Context, path string, pairs []scope.Pair, api s
 		}
 		c := &connection{connectionInfo: cfg.connectionInfo}
 		switch cfg.Provider {
+		case ProviderQRSimulator:
+			if production || len(cfg.WebhookFiles) < 1 || len(cfg.WebhookFiles) > 2 {
+				return nil, nil, nil, errConnection
+			}
+			key, err := readCredential(cfg.KeyFile)
+			if err != nil {
+				return nil, nil, nil, errConnection
+			}
+			c.provider, err = connectQR(ctx, cfg, key)
+			if err != nil {
+				return nil, nil, nil, errConnection
+			}
+			_, _ = fingerprint.Write([]byte("\x00" + key))
+			for _, file := range cfg.WebhookFiles {
+				v, err := readCredential(file)
+				if err != nil || secrets[v] || !qrsim.ValidSecret(v) {
+					return nil, nil, nil, errConnection
+				}
+				secrets[v] = true
+				_, _ = fingerprint.Write([]byte("\x00" + v))
+				c.webhookSecrets = append(c.webhookSecrets, v)
+			}
 		case ProviderMock:
 			if cfg.Mode != "test" || cfg.KeyFile != "" || len(cfg.WebhookFiles) != 0 {
 				return nil, nil, nil, errConnection

@@ -26,6 +26,7 @@ var visibleKey = regexp.MustCompile(`^[!-~]{1,255}$`)
 func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
 	if h.service != nil && h.service.registry != nil && h.service.registry.connections != nil {
 		r.Post("/api/v2/payments/webhooks/stripe/{connection_id}", h.connectionWebhook)
+		r.Post("/api/v2/payments/webhooks/qr_simulator/{connection_id}", h.qrWebhook)
 	} else {
 		r.Post("/api/v1/payments/webhooks/stripe", h.stripeWebhook)
 	}

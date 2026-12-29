@@ -31,6 +31,10 @@ button:disabled { opacity: .6; cursor: progress; }
 .secondary:hover { background: #dbeae0; }
 :focus-visible { outline: 3px solid #9a6500; outline-offset: 3px; }
 #qr canvas, #qr svg { display: block; margin: auto; max-width: 100%; height: auto; }
+#qr canvas { image-rendering: pixelated; }
+#simulate { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+#simulate span { grid-column: 1 / -1; text-align: center; color: #785316; font-size: 14px; }
+#simulate button { margin-top: 0; padding-inline: 4px; }
 @media (max-width: 710px) {
   main { grid-template-columns: 1fr; }
   aside { border-right: 0; border-bottom: 1px solid #dfe6de; }

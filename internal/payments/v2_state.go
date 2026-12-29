@@ -68,6 +68,10 @@ func (r *Repository) snapshot(ctx context.Context, pair scope.Pair, id uuid.UUID
 // A webhook or poll completes the operation that produced the pending snapshot.
 // An unsolicited settlement of a different command must not mint a new operation.
 func settleV2(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus, declined bool) error {
+	return settleResultV2(ctx, tx, p, &ProviderResult{Status: status}, declined)
+}
+
+func settleResultV2(ctx context.Context, tx pgx.Tx, p *Payment, result *ProviderResult, declined bool) error {
 	op := operation{Pair: p.Pair, ID: p.LastOperationID, PaymentID: p.ID}
 	err := tx.QueryRow(ctx, `SELECT operation FROM payments.idempotency_keys WHERE operation_id=$1
         AND payment_id=$2 AND application_id=$3 AND shop_id=$4 AND response_status=202 FOR UPDATE`,
@@ -75,10 +79,10 @@ func settleV2(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus, 
 	if err != nil {
 		return err
 	}
-	if status == PaymentStatusVoided && op.Kind != void {
-		status = PaymentStatusFailed
+	if result.Status == PaymentStatusVoided && op.Kind != void {
+		result.Status = PaymentStatusFailed
 	}
-	return finishV2(ctx, tx, p, &op, &ProviderResult{Status: status}, declined)
+	return finishV2(ctx, tx, p, &op, result, declined)
 }
 
 func outcome(kind, mode string, status PaymentStatus, declined bool) (string, string, int, error) {
@@ -150,6 +154,9 @@ func finishV2(ctx context.Context, tx pgx.Tx, p *Payment, op *operation, result 
 		AmountMinor: p.AmountCents, Currency: p.Currency, MethodID: p.MethodID, CaptureMode: p.CaptureMode}
 	if state == "declined" {
 		d.Reason = "provider_declined"
+		if result.Expired {
+			d.Reason = "expired"
+		}
 	}
 	op.V2 = paymentv2.Payment{Data: d, NextAction: action}
 	op.Code = code

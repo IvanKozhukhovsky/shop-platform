@@ -23,7 +23,25 @@ function clearAction() {
   clearTimeout(expiry)
   el('action').hidden = true
   el('action').onclick = null
+  el('simulate').hidden = true
+  el('approve').onclick = el('decline').onclick = null
   el('qr').replaceChildren()
+}
+
+function showSimulator(order) {
+  if (store.gateway !== null) return
+  const scan = result => run(async () => {
+    const response = await fetch('/demo/scan', {
+      method: 'POST', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(5000),
+      headers: { Authorization: 'Bearer local-demo', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ result, order_id: order.id, payment_id: order.latest_payment_id }),
+    })
+    if (!response.ok && response.status !== 409) throw new CheckoutError('Проверьте состояние демонстрационного стенда.')
+    await refresh()
+  })
+  el('approve').onclick = () => scan('pay')
+  el('decline').onclick = () => scan('decline')
+  el('simulate').hidden = false
 }
 
 // One operation at a time. Never include a server/SDK exception in the UI.
@@ -87,8 +105,11 @@ async function display(order) {
       el('message').textContent = 'Время подтверждения истекло. Обновите статус.'
     }, Math.min(action.expires - Date.now(), 2 ** 31 - 1))
     if (action.type === 'qr') {
-      el('message').textContent = 'Отсканируйте QR в приложении банка.'
+      el('title').textContent = 'Оплата по QR'
+      el('message').textContent = (store.gateway === null ? 'Тестовый код действует до ' : 'Отсканируйте код до ') +
+        new Date(action.expires).toLocaleTimeString('ru-RU')
       await action.run(el('qr'))
+      showSimulator(order)
     } else {
       el('message').textContent = 'Подтвердите оплату у платёжного провайдера.'
       el('action').hidden = false

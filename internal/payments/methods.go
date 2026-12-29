@@ -24,6 +24,8 @@ func adapterMethods(provider ProviderName) []paymentv2.Method {
 	switch provider {
 	case ProviderStripe:
 		return []paymentv2.Method{{MethodID: "card", CaptureMode: "manual", InstrumentRequired: true}}
+	case ProviderQRSimulator:
+		return []paymentv2.Method{{MethodID: "qr", CaptureMode: "automatic"}}
 	case ProviderMock:
 		return []paymentv2.Method{{MethodID: "card", CaptureMode: "manual"}, {MethodID: "qr", CaptureMode: "automatic"}}
 	}

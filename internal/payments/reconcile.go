@@ -102,7 +102,7 @@ func (s *Service) checkPending(ctx context.Context) error {
 	rows, err := s.repo.db.Query(ctx, `UPDATE payments.payments SET next_check_at=CASE
         WHEN status NOT IN ('failed','voided') THEN now()+interval '2 minutes'
         WHEN updated_at>now()-interval '24 hours' THEN now()+interval '2 hours' END
-        WHERE id IN (SELECT id FROM payments.payments p WHERE provider_name='stripe' AND next_check_at<=now()
+        WHERE id IN (SELECT id FROM payments.payments p WHERE provider_name IN ('stripe','qr_simulator') AND next_check_at<=now()
         AND (($1 AND connection_id IS NULL) OR (NOT $1 AND EXISTS (
             SELECT FROM payments.connections c WHERE c.id=p.connection_id AND c.revision=$2)))
         ORDER BY next_check_at LIMIT 20 FOR UPDATE SKIP LOCKED)
@@ -119,6 +119,12 @@ func (s *Service) checkPending(ctx context.Context) error {
 			return ctx.Err()
 		}
 		ref := p.TransactionID
+		if p.ProviderName == ProviderQRSimulator {
+			if err := s.reconcileQR(ctx, s.registry.connections[p.ConnectionID], ref); err != nil {
+				s.logger.Warn("pending QR simulator status", zap.String("payment_id", p.ID.String()), zap.Error(err))
+			}
+			continue
+		}
 		isRefund := p.Status == PaymentStatusRefundPending
 		if isRefund {
 			ref = p.RefundID

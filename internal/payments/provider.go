@@ -64,6 +64,7 @@ type ProviderResult struct {
 	ProviderPaymentID string
 	RefundID          string
 	Status            PaymentStatus
+	Expired           bool
 	NextAction        *paymentv2.NextAction
 	ClientSecret      string
 	NextActionURL     string

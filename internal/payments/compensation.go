@@ -131,7 +131,7 @@ func (s *Service) compensate(ctx context.Context, job *lateSettlement) (string, 
 	in := &ProviderInput{OperationID: job.operation, InternalPaymentID: p.ID, OrderID: p.OrderID, AmountCents: p.AmountCents,
 		Currency: p.Currency, ProviderPaymentID: p.TransactionID, MethodID: p.MethodID, CaptureMode: p.CaptureMode}
 	status, err := verifier.VerifyLate(ctx, in, job.refund)
-	if errors.Is(err, ErrPaymentRefundFailed) || errors.Is(err, errStripeMismatch) {
+	if errors.Is(err, ErrPaymentRefundFailed) || errors.Is(err, errStripeMismatch) || errors.Is(err, errQRMismatch) {
 		return "review", nil
 	}
 	if err != nil {
@@ -142,7 +142,7 @@ func (s *Service) compensate(ctx context.Context, job *lateSettlement) (string, 
 			return "review", nil
 		}
 		result, err := provider.Refund(ctx, in)
-		if errors.Is(err, ErrPaymentRefundFailed) || errors.Is(err, errStripeMismatch) {
+		if errors.Is(err, ErrPaymentRefundFailed) || errors.Is(err, errStripeMismatch) || errors.Is(err, errQRMismatch) {
 			return "review", nil
 		}
 		if err != nil {
