@@ -4,7 +4,7 @@
 
 ## Подключение
 
-1. Остановите обработчики прежнего выпуска и примените миграции Payments по 011 и Orders по 008. Настройте [подключение Stripe](PAYMENT_CONNECTIONS.md) с включённым `card/manual` для валюты магазина. В демонстрационном режиме [витрины](../examples/store-checkout/README.md) достаточно локального имитатора.
+1. Остановите обработчики прежнего выпуска и примените миграции Payments по 012 и Orders по 009. Настройте [подключение Stripe](PAYMENT_CONNECTIONS.md) с включённым `card/manual` для валюты магазина. В демонстрационном режиме [витрины](../examples/store-checkout/README.md) достаточно локального имитатора.
 2. В [политике Gateway](STORES_V2.md) задайте `GATEWAY_INSTRUMENTS_ACCESS_FILE`. Для каждой пары приложения и магазина укажите список `users` и выдайте `payments.instruments.setup` для начала и подтверждения привязки, `payments.instruments.read` для списка и `payments.instruments.detach` для отзыва. Повторите служебные назначения в `PAYMENTS_ACCESS_FILE` без `users`. Без файла Gateway не публикует эти маршруты.
 3. В `ORDERS_PAYMENTS_ACCESS_FILE` и `PAYMENTS_ACCESS_FILE` дайте Orders право `payments.instruments.use` на том же токене, что и `payments.methods`, и на том же токене, что и `payments.create`. Можно использовать один токен Orders со всеми тремя правами. Для Gateway выделите отдельный токен. Не передавайте служебные ключи в браузер.
 4. Для самостоятельной витрины со Stripe используйте публичный тестовый ключ того же аккаунта и загружайте Stripe.js с сайта провайдера. В [примере адаптера](../examples/store-checkout/stripe.mjs) данные карты вводятся в Payment Element. Отключите запись тел запросов, ответов и данных SDK в журналы и аналитику.

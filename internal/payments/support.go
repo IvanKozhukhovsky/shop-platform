@@ -134,10 +134,62 @@ func (s *Service) supportReport(ctx context.Context, pair scope.Pair, actor uuid
 
 func (s *Service) inspect(ctx context.Context, x *observation) {
 	x.Finding = s.compareProvider(ctx, x)
+	// A successful last refund alone cannot prove the cumulative balance.
+	// Preserve recovery of an in-flight operation and never automatically
+	// reverse an already posted refund because of a later discrepancy.
+	if x.Finding == "matched" && x.Provider == ProviderStripe && x.kind == refund && x.RefundedAmountMinor > 0 {
+		x.Finding = s.checkEarlierRefunds(ctx, x)
+	}
 	switch x.Finding {
 	case "mismatch", "unknown", "unavailable":
 		s.metrics.RecordDiscrepancy(x.Finding)
 	}
+}
+
+// Recheck earlier credits using their original provider references. Release
+// the DB connection before any provider call, and bound the total read time.
+func (s *Service) checkEarlierRefunds(ctx context.Context, x *observation) string {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	type credit struct {
+		id     uuid.UUID
+		ref    string
+		amount int
+	}
+	rows, err := s.repo.db.Query(ctx, `SELECT operation_id,provider_ref,amount_minor
+		FROM payments.refunds WHERE payment_id=$1 AND operation_id<>$2
+		AND state='succeeded' ORDER BY created_at DESC`, x.PaymentID, x.OperationID)
+	if err != nil {
+		return "unavailable"
+	}
+	credits, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (credit, error) {
+		var c credit
+		err := row.Scan(&c.id, &c.ref, &c.amount)
+		return c, err
+	})
+	if err != nil {
+		return "unavailable"
+	}
+	for _, c := range credits {
+		obj, err := s.readStripe(ctx, x.pair, x.connectionID, x.accountID, c.ref, true)
+		if err == nil && obj.matches(x.intent, c.amount, x.Currency, true) && obj.Status == "succeeded" {
+			continue
+		}
+		x.OperationID, x.ProviderReference, x.RefundAmountMinor = c.id, c.ref, c.amount
+		x.ObservedStatus, x.ObservedAmount, x.ObservedCurrency = "", 0, ""
+		if errors.Is(err, errStripeMismatch) {
+			return "mismatch"
+		}
+		if err != nil {
+			return "unavailable"
+		}
+		x.ObservedStatus, x.ObservedAmount = obj.Status, obj.Amount
+		if currency := strings.ToUpper(obj.Currency); currencyCode.MatchString(currency) {
+			x.ObservedCurrency = currency
+		}
+		return "mismatch"
+	}
+	return "matched"
 }
 
 // An unresolved authorization with no recorded provider ID must be escalated.

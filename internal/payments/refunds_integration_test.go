@@ -302,6 +302,17 @@ func TestPartialRefunds(t *testing.T) {
 	}
 	check(ops, "duplicate", plain, 409)
 	balance(2500, 0, 0, 4)
+	// Even when the last operation agrees, the provider may now report a
+	// reversal of an older credit. Flag that exact operation for support.
+	mu.Lock()
+	final["/v1/refunds/re_2"] = makeRefund("re_2", "failed", "1000")
+	mu.Unlock()
+	notify("re_2", "1000", "failed", 204)
+	observed, err := svc.supportReconcile(ctx, pair, uuid.New(), id)
+	if err != nil || observed.Finding != "mismatch" || observed.OperationID != first.OperationID || observed.RefundAmountMinor != 1000 || observed.ObservedStatus != "failed" {
+		t.Fatalf("older reversal missing: %+v %v", observed, err)
+	}
+	balance(2500, 0, 0, 4)
 	var n int
 	if err := db.QueryRow(ctx, `SELECT count(*) FROM payments.outbox WHERE event_type='payment.partially_refunded'`).Scan(&n); err != nil || n != 2 {
 		t.Fatal("wrong event count", n, err)

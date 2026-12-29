@@ -39,6 +39,11 @@ func (cardCatalog) GetOffer(context.Context, uuid.UUID) (int, string, error) { r
 // The SDK completes setup on a local Stripe stand-in. Orders, Payments,
 // Gateway and the SQL schemas are real. Inventory delivery is explicit.
 func TestSavedCardCheckout(t *testing.T) {
+	t.Run("full", func(t *testing.T) { savedCardCheckout(t, false) })
+	t.Run("partial_and_remainder", func(t *testing.T) { savedCardCheckout(t, true) })
+}
+
+func savedCardCheckout(t *testing.T, partial bool) {
 	t.Setenv("ENV", "test")
 	ctx, log := t.Context(), zaptest.NewLogger(t)
 	pool := testutil.Postgres(t, "orders", "payments")
@@ -60,7 +65,7 @@ func TestSavedCardCheckout(t *testing.T) {
 	for _, p := range []scope.Pair{a, b} {
 		key, account := "sk_test_"+uuid.NewString(), "acct_"+strings.ReplaceAll(uuid.NewString(), "-", "")
 		accounts[key] = account
-		conf.Connections = append(conf.Connections, connectionConfig{connectionInfo: connectionInfo{Pair: p, ID: uuid.New(), Provider: ProviderStripe, Account: account, Mode: "test", Enabled: true,
+		conf.Connections = append(conf.Connections, connectionConfig{connectionInfo: connectionInfo{Pair: p, ID: uuid.New(), Provider: ProviderStripe, Account: account, Mode: "test", Enabled: true, PartialRefunds: partial,
 			Capabilities: []capability{{Method: "card", Mode: "manual", Currencies: []string{"EUR"}, Minimum: 100, Maximum: 2000}}},
 			KeyFile: save(key), WebhookFiles: []string{save("whsec_" + uuid.NewString())}})
 		for _, permissions := range [][]string{
@@ -132,8 +137,23 @@ func TestSavedCardCheckout(t *testing.T) {
 		case "/v1/payment_intents/pi_buy/capture":
 			fmt.Fprint(w, `{"id":"pi_buy","status":"succeeded","amount":1250,"amount_received":1250,"currency":"eur"}`)
 		case "/v1/refunds":
-			refunds.Add(1)
-			fmt.Fprint(w, `{"id":"re_buy","payment_intent":"pi_buy","status":"succeeded","amount":1250,"currency":"eur"}`)
+			n := refunds.Add(1)
+			if r.FormValue("payment_intent") != "pi_buy" || r.FormValue("customer") != "" || r.FormValue("payment_method") != "" {
+				t.Error("refund must reference original charge without a saved card")
+			}
+			amount := 1250
+			if partial {
+				amount = 1000
+				if n == 1 {
+					amount = 250
+				}
+				if r.FormValue("amount") != fmt.Sprint(amount) {
+					t.Error("unexpected partial refund amount")
+				}
+			} else if r.FormValue("amount") != "" {
+				t.Error("unexpected change to implicit full refund")
+			}
+			fmt.Fprintf(w, `{"id":"re_buy_%d","payment_intent":"pi_buy","status":"succeeded","amount":%d,"currency":"eur"}`, n, amount)
 		default:
 			t.Errorf("unexpected Stripe call %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -285,9 +305,30 @@ func TestSavedCardCheckout(t *testing.T) {
 		t.Fatal("duplicate checkout after detach")
 	}
 	call(a, owner, "/orders", "new", body, 400, nil)
+	wantRefunds := int32(1)
+	if partial {
+		// A store can adjust the original charge after revocation. Its
+		// event has not yet reached Orders when the buyer requests cancellation.
+		token, ok := access.Token(a, "payments.refund")
+		if !ok {
+			t.Fatal("missing merchant grant")
+		}
+		api := a.Path() + "/payments/" + order.LatestPaymentID.String() + "/operations"
+		for range 2 {
+			req := httptest.NewRequestWithContext(ctx, "POST", api, strings.NewReader(`{"operation":"refund","amount_minor":250,"currency":"EUR"}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Idempotency-Key", "post-detach")
+			rec := httptest.NewRecorder()
+			paymentsAPI.ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				t.Fatalf("merchant refund after detach: %d", rec.Code)
+			}
+		}
+		wantRefunds = 2
+	}
 	call(a, owner, detail+"/cancel", "", "{}", 204, nil)
 	call(a, owner, detail, "", "", 200, &order)
-	if order.PaymentStatus != "refunded" || refunds.Load() != 1 || charges.Load() != 2 {
+	if order.PaymentStatus != "refunded" || order.RefundedAmountMinor != 1250 || refunds.Load() != wantRefunds || charges.Load() != 2 {
 		t.Fatalf("refund after detach: %s", order.PaymentStatus)
 	}
 	var leaked bool
