@@ -30,6 +30,7 @@
 - **[Руководство по API](docs/API_USAGE_GUIDE.md)** - Полное руководство по использованию API
 - **[Payments Service](cmd/payments-service/README.md)** — провайдеры, вебхук Stripe, внутренний API и сверка операций
 - **[Контракты Kafka](docs/EVENT_CONTRACTS.md)** — события заказа, резерва и оплаты, повторы и DLQ
+- **[Проект контракта Payments v2](docs/adr/0010-payments-v2.md)** — приложения, магазины, попытки оплаты, схемы HTTP и Kafka и проверяемые примеры
 - **[Kafka Consumer Lag](docs/kafka-consumer-lag-guide.md)** - Работа с Kafka и consumer lag
 - **[Kafka HA / топики](docs/KAFKA_HA.md)** - кластер, репликация, партиции
 - **[PostgreSQL: масштабирование и пулы](docs/DATA_TIER_POSTGRES.md)** - реплики, лимиты `DB_POOL_*`

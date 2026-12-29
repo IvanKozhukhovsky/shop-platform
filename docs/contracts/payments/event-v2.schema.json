@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Событие Payments v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "event_type",
+    "aggregate_id",
+    "occurred_at",
+    "data"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "event_id": {
+      "$ref": "payment.schema.json#/$defs/id"
+    },
+    "event_type": {
+      "type": "string"
+    },
+    "aggregate_id": {
+      "$ref": "payment.schema.json#/$defs/id"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "trace_id": {
+      "type": "string"
+    },
+    "data": {
+      "$ref": "payment.schema.json"
+    }
+  },
+  "oneOf": [
+    { "properties": {
+      "event_type": { "const": "payment.authorized" },
+      "data": { "properties": { "status": { "const": "authorized" }, "operation_status": { "const": "succeeded" } } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.captured" },
+      "data": { "properties": { "status": { "const": "captured" }, "operation_status": { "const": "succeeded" } } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.failed" },
+      "data": { "properties": { "status": { "const": "failed" }, "operation_status": { "const": "declined" } } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.voided" },
+      "data": { "properties": { "status": { "const": "voided" }, "operation_status": { "const": "succeeded" } } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.void_failed" },
+      "data": { "properties": {
+        "operation": { "const": "void" }, "operation_status": { "const": "declined" },
+        "status": { "enum": ["authorized", "captured"] }
+      } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.refunded" },
+      "data": { "properties": { "status": { "const": "refunded" }, "operation_status": { "const": "succeeded" } } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.refund_failed" },
+      "data": { "properties": {
+        "operation": { "const": "refund" }, "operation_status": { "const": "declined" },
+        "status": { "const": "captured" }
+      } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.requires_action" },
+      "data": { "properties": { "status": { "const": "requires_action" }, "operation_status": { "const": "pending" } } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.processing" },
+      "data": { "properties": { "status": { "const": "processing" }, "operation_status": { "const": "pending" } } }
+    } },
+    { "properties": {
+      "event_type": { "const": "payment.refund_pending" },
+      "data": { "properties": { "status": { "const": "refund_pending" }, "operation_status": { "const": "pending" } } }
+    } }
+  ]
+}

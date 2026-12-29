@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Payments v2 — состояние попытки и последней операции",
+  "$defs": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "not": { "const": "00000000-0000-0000-0000-000000000000" }
+    },
+    "externalOrder": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S" },
+    "amount": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "method": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+    "mode": { "enum": ["manual", "automatic"] }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "application_id", "shop_id", "external_order_id", "payment_id", "payment_version",
+    "operation_id", "operation", "operation_status", "status", "amount_minor", "currency",
+    "method_id", "capture_mode"
+  ],
+  "properties": {
+    "application_id": { "$ref": "#/$defs/id" },
+    "shop_id": { "$ref": "#/$defs/id" },
+    "external_order_id": { "$ref": "#/$defs/externalOrder" },
+    "payment_id": { "$ref": "#/$defs/id" },
+    "payment_version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "operation_id": { "$ref": "#/$defs/id" },
+    "operation": { "enum": ["create", "capture", "void", "refund"] },
+    "operation_status": { "enum": ["pending", "succeeded", "declined"] },
+    "status": {
+      "enum": ["requires_action", "processing", "authorized", "captured", "failed", "voided", "refund_pending", "refunded"]
+    },
+    "amount_minor": { "$ref": "#/$defs/amount" },
+    "currency": { "$ref": "#/$defs/currency" },
+    "method_id": { "$ref": "#/$defs/method" },
+    "capture_mode": { "$ref": "#/$defs/mode" },
+    "reason": { "enum": ["provider_declined", "expired", "customer_cancelled"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "operation": { "const": "capture" } } },
+      "then": { "properties": { "capture_mode": { "const": "manual" } } }
+    },
+    {
+      "if": { "properties": { "operation_status": { "const": "declined" } } },
+      "then": { "required": ["reason"] },
+      "else": { "not": { "required": ["reason"] } }
+    }
+  ],
+  "oneOf": [
+    { "properties": {
+      "operation": { "const": "create" }, "operation_status": { "const": "pending" },
+      "status": { "const": "requires_action" }
+    } },
+    { "properties": {
+      "operation": { "enum": ["create", "capture", "void"] }, "operation_status": { "const": "pending" },
+      "status": { "const": "processing" }
+    } },
+    { "properties": {
+      "operation": { "const": "create" }, "operation_status": { "const": "succeeded" },
+      "status": { "const": "authorized" }, "capture_mode": { "const": "manual" }
+    } },
+    { "properties": {
+      "operation": { "const": "create" }, "operation_status": { "const": "succeeded" },
+      "status": { "const": "captured" }, "capture_mode": { "const": "automatic" }
+    } },
+    { "properties": {
+      "operation": { "const": "capture" }, "operation_status": { "const": "succeeded" },
+      "status": { "const": "captured" }
+    } },
+    { "properties": {
+      "operation": { "enum": ["create", "capture"] }, "operation_status": { "const": "declined" },
+      "status": { "const": "failed" }
+    } },
+    { "properties": {
+      "operation": { "const": "void" }, "operation_status": { "const": "succeeded" },
+      "status": { "const": "voided" }
+    } },
+    { "properties": {
+      "operation": { "const": "void" }, "operation_status": { "const": "declined" },
+      "status": { "const": "authorized" }, "capture_mode": { "const": "manual" }
+    } },
+    { "properties": {
+      "operation": { "const": "void" }, "operation_status": { "const": "declined" },
+      "status": { "const": "captured" }
+    } },
+    { "properties": {
+      "operation": { "const": "refund" }, "operation_status": { "const": "pending" },
+      "status": { "const": "refund_pending" }
+    } },
+    { "properties": {
+      "operation": { "const": "refund" }, "operation_status": { "const": "succeeded" },
+      "status": { "const": "refunded" }
+    } },
+    { "properties": {
+      "operation": { "const": "refund" }, "operation_status": { "const": "declined" },
+      "status": { "const": "captured" }
+    } }
+  ]
+}

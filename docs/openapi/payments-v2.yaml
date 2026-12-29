@@ -1,0 +1,346 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: Payments API v2
+  version: 2.0.0
+  description: |
+    Проект контракта для межсервисного API. Маршруты ещё не включены.
+    Учетные данные сервиса связывают приложение с разрешёнными магазинами и операциями.
+    Параметры пути сами по себе доступа не дают.
+servers:
+  - url: https://payments.example.invalid
+security:
+  - serviceIdentity: []
+paths:
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+    post:
+      operationId: createPayment
+      summary: Начать одну попытку оплаты
+      description: |
+        Вызывающее приложение сохраняет payment_id до вызова. Сумму определяет
+        доверенный сервер приложения. Payments проверяет доступность метода и режима.
+      x-required-permission: payments.create
+      parameters:
+        - $ref: '#/components/parameters/Key'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePayment'
+      responses:
+        '200':
+          $ref: '#/components/responses/CreateCompleted'
+        '202':
+          $ref: '#/components/responses/CreateWaiting'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/CreateDeclined'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unknown'
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/{payment_id}:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+      - $ref: '#/components/parameters/Payment'
+    get:
+      operationId: getPayment
+      summary: Получить последнее состояние попытки
+      x-required-permission: payments.read
+      responses:
+        '200':
+          description: Актуальное состояние, включая действие владельца для активного подтверждения
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unknown'
+  /api/v2/applications/{application_id}/shops/{shop_id}/payments/{payment_id}/operations:
+    parameters:
+      - $ref: '#/components/parameters/Application'
+      - $ref: '#/components/parameters/Shop'
+      - $ref: '#/components/parameters/Payment'
+    post:
+      operationId: executePaymentOperation
+      summary: Списать всю сумму, отменить попытку до списания или полностью вернуть деньги
+      description: |
+        Требуется ровно то разрешение, которое соответствует operation.
+        Сумма, валюта и подключение берутся из попытки. В режиме automatic вызов capture запрещён.
+        После 202 окончательный результат void доступен через GET с прежним operation_id.
+        При отказе отмены Payments публикует payment.void_failed.
+      x-permissions-by-operation:
+        capture: payments.capture
+        void: payments.void
+        refund: payments.refund
+      parameters:
+        - $ref: '#/components/parameters/Key'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Command'
+      responses:
+        '200':
+          $ref: '#/components/responses/CommandCompleted'
+        '202':
+          $ref: '#/components/responses/CommandWaiting'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/CommandDeclined'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unknown'
+components:
+  securitySchemes:
+    serviceIdentity:
+      type: http
+      scheme: bearer
+      description: Проверяемое удостоверение сервиса. Пользовательский JWT не даёт доступа.
+  parameters:
+    Application:
+      in: path
+      name: application_id
+      required: true
+      schema:
+        $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+    Shop:
+      in: path
+      name: shop_id
+      required: true
+      schema:
+        $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+    Payment:
+      in: path
+      name: payment_id
+      required: true
+      schema:
+        $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+    Key:
+      in: header
+      name: Idempotency-Key
+      required: true
+      description: |
+        Уникален для пары приложения и магазина. Срок повтора ответа составляет
+        30 дней с окончательного результата. При неизвестном результате сохраните
+        ключ и параметры. Повторное использование ключа для другой операции запрещено.
+      schema: { type: string, pattern: '^[!-~]{1,255}$' }
+  headers:
+    NoStore:
+      required: true
+      schema: { type: string, const: no-store }
+  responses:
+    CreateCompleted:
+      description: Операция завершена
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Payment'
+              - properties:
+                  data:
+                    properties:
+                      operation: { const: create }
+                      operation_status: { const: succeeded }
+    CreateWaiting:
+      description: Ожидается действие клиента или окончательный ответ провайдера
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Payment'
+              - properties:
+                  data:
+                    properties:
+                      operation: { const: create }
+                      operation_status: { const: pending }
+    CreateDeclined:
+      description: Окончательный отказ в созданной попытке.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Payment'
+              - properties:
+                  data:
+                    properties:
+                      operation: { const: create }
+                      operation_status: { const: declined }
+    CommandCompleted:
+      description: Операция завершена
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Payment'
+              - properties:
+                  data:
+                    properties:
+                      operation: { enum: [capture, void, refund] }
+                      operation_status: { const: succeeded }
+    CommandWaiting:
+      description: Ожидается окончательный ответ провайдера
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Payment'
+              - properties:
+                  data:
+                    properties:
+                      operation: { enum: [capture, void, refund] }
+                      operation_status: { const: pending }
+    CommandDeclined:
+      description: Отказ списания, отмены или возврата. После отказа отмены статус отражает фактическое состояние (authorized или captured), после отказа возврата остаётся captured.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Payment'
+              - properties:
+                  data:
+                    properties:
+                      operation: { enum: [capture, void, refund] }
+                      operation_status: { const: declined }
+    Invalid:
+      description: Недопустимое тело, валюта, способ или ключ
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Error'
+              - properties:
+                  code: { const: invalid_request }
+    Unauthorized:
+      description: Отсутствуют либо недействительны служебные учётные данные
+    Forbidden:
+      description: Нет разрешения на приложение, магазин или операцию
+    NotFound:
+      description: В заданном контексте попытка не найдена
+    Conflict:
+      description: Конфликт параметров, ранее использованный ключ или недопустимый переход
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Error'
+              - properties:
+                  code: { enum: [key_conflict, key_expired, invalid_state] }
+    Unknown:
+      description: Состояние не установлено. Запросить GET, затем повторять только исходный запрос с прежним ключом.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/Error'
+              - properties:
+                  code: { enum: [outcome_unknown, unavailable] }
+  schemas:
+    CreatePayment:
+      type: object
+      additionalProperties: false
+      required: [external_order_id, payment_id, amount_minor, currency, method_id, capture_mode]
+      properties:
+        external_order_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/externalOrder'
+        payment_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/id'
+        amount_minor:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/amount'
+        currency:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/currency'
+        method_id:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/method'
+        capture_mode:
+          $ref: '../contracts/payments/payment.schema.json#/$defs/mode'
+        instrument_token:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          writeOnly: true
+          description: Непрозрачный токен или ссылка на сессию от SDK. Передача номера карты или CVC запрещена.
+    Command:
+      type: object
+      additionalProperties: false
+      required: [operation]
+      properties:
+        operation: { enum: [capture, void, refund] }
+    Payment:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          $ref: '../contracts/payments/payment.schema.json'
+        next_action:
+          $ref: '#/components/schemas/NextAction'
+      if:
+        properties:
+          data:
+            properties:
+              status: { const: requires_action }
+      then:
+        required: [next_action]
+      else:
+        not:
+          required: [next_action]
+    NextAction:
+      type: object
+      required: [type, expires_at]
+      properties:
+        expires_at: { type: string, format: date-time }
+      oneOf:
+        - properties:
+            type: { const: sdk }
+            client_secret: { type: string, minLength: 1 }
+          required: [client_secret]
+        - properties:
+            type: { const: redirect }
+            url: { type: string, format: uri, pattern: '^https://' }
+          required: [url]
+        - properties:
+            type: { const: qr }
+            payload: { type: string, minLength: 1 }
+          required: [payload]
+      unevaluatedProperties: false
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code:
+          enum: [invalid_request, key_conflict, key_expired, invalid_state, outcome_unknown, unavailable]
