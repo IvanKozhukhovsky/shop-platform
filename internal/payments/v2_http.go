@@ -115,7 +115,9 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 
 func decodeV2(w http.ResponseWriter, r *http.Request, dst any) bool {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
-	if err != nil || !utf8.Valid(raw) || !validConfigKeys(json.NewDecoder(bytes.NewReader(raw))) {
+	// Optional fields are omitted on the wire. Explicit nulls or empty
+	// strings must not turn validation of a selection into discovery.
+	if err != nil || !utf8.Valid(raw) || !validJSONFields(json.NewDecoder(bytes.NewReader(raw)), false) {
 		return false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))

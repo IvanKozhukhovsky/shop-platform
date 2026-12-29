@@ -126,6 +126,7 @@ func TestPaymentMethodDiscoveryAndAutomaticCapture(t *testing.T) {
 		`"method_id":"qr","instrument_token":"pm_test_card"`, `"method_id":"qr","capture_mode":"automatic"`,
 		`"method_id":"qr","cvc":"123"`, `"method_id":"qr","pan":"4242424242424242"`,
 		`"method_id":"card","method_id":"qr"`, `"Method_ID":"qr"`, `"method_id":null`,
+		`"method_id":""`, `"instrument_token":""`, `"method_id":"qr","instrument_token":""`,
 	} {
 		post(a, token, "/methods", "", `{"amount_minor":150,"currency":"EUR",`+extra+"}", 400)
 	}

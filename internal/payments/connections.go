@@ -26,8 +26,12 @@ var configField = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 // encoding/json accepts duplicate keys and case-insensitive aliases. Both
 // would make the deployment's choice of account or enabled flag ambiguous.
 func validConfigKeys(d *json.Decoder) bool {
+	return validJSONFields(d, true)
+}
+
+func validJSONFields(d *json.Decoder, allowEmpty bool) bool {
 	tok, err := d.Token()
-	if err != nil || tok == nil {
+	if err != nil || tok == nil || (!allowEmpty && tok == "") {
 		return false
 	}
 	switch tok {
@@ -36,14 +40,14 @@ func validConfigKeys(d *json.Decoder) bool {
 		for d.More() {
 			field, err := d.Token()
 			key, ok := field.(string)
-			if err != nil || !ok || !configField.MatchString(key) || seen[key] || !validConfigKeys(d) {
+			if err != nil || !ok || !configField.MatchString(key) || seen[key] || !validJSONFields(d, allowEmpty) {
 				return false
 			}
 			seen[key] = true
 		}
 	case json.Delim('['):
 		for d.More() {
-			if !validConfigKeys(d) {
+			if !validJSONFields(d, allowEmpty) {
 				return false
 			}
 		}
