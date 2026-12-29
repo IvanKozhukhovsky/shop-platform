@@ -1,0 +1,117 @@
+[
+  {
+    "request": {
+      "method": "POST",
+      "path": "/api/v2/applications/00000001-0000-4000-8000-000000000001/shops/00000002-0000-4000-8000-000000000002/payments",
+      "headers": {
+        "Idempotency-Key": "create-A-42-1"
+      },
+      "body": {
+        "external_order_id": "A-42",
+        "payment_id": "00000003-0000-4000-8000-000000000003",
+        "amount_minor": 1000,
+        "currency": "EUR",
+        "method_id": "card",
+        "capture_mode": "manual",
+        "instrument_token": "instrument_example_01"
+      }
+    },
+    "http_status": 202,
+    "response": {
+      "data": {
+        "application_id": "00000001-0000-4000-8000-000000000001",
+        "shop_id": "00000002-0000-4000-8000-000000000002",
+        "external_order_id": "A-42",
+        "payment_id": "00000003-0000-4000-8000-000000000003",
+        "amount_minor": 1000,
+        "currency": "EUR",
+        "method_id": "card",
+        "capture_mode": "manual",
+        "payment_version": 1,
+        "operation_id": "00000004-0000-4000-8000-000000000301",
+        "operation": "create",
+        "operation_status": "pending",
+        "status": "requires_action"
+      },
+      "next_action": {
+        "type": "sdk",
+        "expires_at": "2026-01-15T10:15:00Z",
+        "client_secret": "sdk_example_only"
+      }
+    },
+    "event": {
+      "event_type": "payment.requires_action",
+      "event_id": "00000005-0000-4000-8000-000000000301",
+      "aggregate_id": "00000003-0000-4000-8000-000000000003",
+      "occurred_at": "2026-01-15T10:00:00Z",
+      "schema_version": 2,
+      "data": {
+        "application_id": "00000001-0000-4000-8000-000000000001",
+        "shop_id": "00000002-0000-4000-8000-000000000002",
+        "external_order_id": "A-42",
+        "payment_id": "00000003-0000-4000-8000-000000000003",
+        "amount_minor": 1000,
+        "currency": "EUR",
+        "method_id": "card",
+        "capture_mode": "manual",
+        "payment_version": 1,
+        "operation_id": "00000004-0000-4000-8000-000000000301",
+        "operation": "create",
+        "operation_status": "pending",
+        "status": "requires_action"
+      }
+    }
+  },
+  {
+    "request": {
+      "method": "POST",
+      "path": "/api/v2/applications/00000001-0000-4000-8000-000000000001/shops/00000002-0000-4000-8000-000000000002/payments/00000003-0000-4000-8000-000000000003/operations",
+      "headers": {
+        "Idempotency-Key": "void-A-42-2"
+      },
+      "body": {
+        "operation": "void"
+      }
+    },
+    "http_status": 200,
+    "response": {
+      "data": {
+        "application_id": "00000001-0000-4000-8000-000000000001",
+        "shop_id": "00000002-0000-4000-8000-000000000002",
+        "external_order_id": "A-42",
+        "payment_id": "00000003-0000-4000-8000-000000000003",
+        "amount_minor": 1000,
+        "currency": "EUR",
+        "method_id": "card",
+        "capture_mode": "manual",
+        "payment_version": 2,
+        "operation_id": "00000004-0000-4000-8000-000000000302",
+        "operation": "void",
+        "operation_status": "succeeded",
+        "status": "voided"
+      }
+    },
+    "event": {
+      "event_type": "payment.voided",
+      "event_id": "00000005-0000-4000-8000-000000000302",
+      "aggregate_id": "00000003-0000-4000-8000-000000000003",
+      "occurred_at": "2026-01-15T10:01:00Z",
+      "schema_version": 2,
+      "data": {
+        "application_id": "00000001-0000-4000-8000-000000000001",
+        "shop_id": "00000002-0000-4000-8000-000000000002",
+        "external_order_id": "A-42",
+        "payment_id": "00000003-0000-4000-8000-000000000003",
+        "amount_minor": 1000,
+        "currency": "EUR",
+        "method_id": "card",
+        "capture_mode": "manual",
+        "payment_version": 2,
+        "operation_id": "00000004-0000-4000-8000-000000000302",
+        "operation": "void",
+        "operation_status": "succeeded",
+        "status": "voided"
+      }
+    }
+  }
+]
