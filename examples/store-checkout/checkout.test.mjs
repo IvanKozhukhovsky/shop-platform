@@ -1,0 +1,154 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID, webcrypto } from 'node:crypto'
+import { checkout, paymentAction } from './checkout.mjs'
+import { store as sample } from './config.mjs'
+
+globalThis.crypto ??= webcrypto
+const store = { ...sample, gateway: 'https://shop.example' }
+const { application_id, shop_id } = store
+const prefix = store.gateway + '/api/v2/applications/' + application_id + '/shops/' + shop_id + '/orders'
+const pending = { application_id, shop_id, id: randomUUID(), status: 'pending', payment_status: 'requires_action' }
+const methods = [
+  { method_id: 'card', capture_mode: 'manual', instrument_required: true },
+  { method_id: 'qr', capture_mode: 'automatic', instrument_required: false },
+]
+const offer = { application_id, shop_id, amount_minor: 1980, currency: 'SGD', methods }
+const reply = (data, status = 200) => ({ status, json: async () => data })
+function session() {
+  const data = new Map()
+  return { data, getItem: k => data.get(k), setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) }
+}
+
+test('Корзина без клиентской цены, выбор метода, повтор с тем же ключом и восстановление GET', async () => {
+  const storage = session()
+  const calls = []
+  const items = [{ product_id: store.items[0].product_id, qty: 1 }]
+  const request = async (url, options) => {
+    calls.push({ url, ...options })
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.credentials, 'omit')
+    assert.equal(options.cache, 'no-store')
+    if (url === prefix + '/payment-methods') return reply(offer)
+    if (url === prefix && calls.length === 2) throw new TypeError('lost response')
+    if (url === prefix) return reply(pending, 201)
+    assert.equal(url, prefix + '/' + pending.id)
+    return reply(pending)
+  }
+  const api = checkout(store, 'jwt-1', storage, request)
+  await api.methods()
+  assert.deepEqual(JSON.parse(calls[0].body), { items })
+  await assert.rejects(api.submit('other', {}))
+  const result = await api.submit('card', { tokenize: async () => 'wallet_session-opaque' })
+  assert.equal(result.status, 'pending')
+  assert.deepEqual(JSON.parse(calls[1].body), { items, method_id: 'card', currency: 'SGD', expected_amount_minor: 1980, instrument_token: 'wallet_session-opaque' })
+  assert.ok(calls[1].headers['Idempotency-Key'])
+  assert.deepEqual(calls[1].headers, calls[2].headers)
+  assert.equal(calls[1].body, calls[2].body)
+  assert.deepEqual([...storage.data.values()], [pending.id])
+  const restored = checkout(store, 'jwt-2', storage, request)
+  assert.equal((await restored.status()).id, pending.id)
+  assert.deepEqual(calls.map(c => c.method), ['POST', 'POST', 'POST', 'GET', 'GET'])
+  assert.equal(calls[4].headers.Authorization, 'Bearer jwt-2')
+})
+
+test('QR без токена и без вызова SDK. Номера и коды не отправляются', async () => {
+  let created
+  const api = checkout(store, 'jwt', session(), async (url, o) => {
+    if (url === prefix + '/payment-methods') return reply(offer)
+    if (url === prefix) { created = JSON.parse(o.body); return reply(pending, 201) }
+    return reply(pending)
+  })
+  await api.methods()
+  for (const token of ['', '123', '1234', '0000000000000000', '0000-0000-0000-0000', 'card token', null]) {
+    await assert.rejects(api.submit('card', { tokenize: async () => token }))
+    assert.equal(created, undefined)
+  }
+  await api.submit('qr', {})
+  assert.equal(created.method_id, 'qr')
+  assert.equal('instrument_token' in created, false)
+})
+
+test('Чужой магазин и подмена ID заказа блокируют результат', async () => {
+  const storage = session()
+  const api = checkout(store, 'jwt', storage, async () => reply({ ...offer, shop_id: randomUUID() }))
+  await assert.rejects(api.methods())
+  storage.setItem('checkout:' + application_id + ':' + shop_id, randomUUID())
+  const other = checkout(store, 'jwt', storage, async () => reply(pending))
+  await assert.rejects(other.status())
+  assert.throws(() => checkout({ ...store, gateway: 'http://untrusted.example' }, 'jwt', session()))
+})
+
+test('SDK не подтверждает заказ. Срок и текущее состояние проверяются до показа и при нажатии', async () => {
+  let now = 100
+  const expires_at = new Date(200).toISOString()
+  const order = { ...pending, next_action: { type: 'sdk', client_secret: 'one-time', expires_at } }
+  let calls = 0
+  const action = paymentAction(order, { handleSDK: async secret => {
+    calls++
+    assert.equal(secret, 'one-time')
+    return { status: 'succeeded' }
+  } }, () => now)
+  assert.equal(await action.run(), undefined)
+  assert.equal(order.status, 'pending')
+  assert.equal(paymentAction({ ...order, cancellation_pending: true }, {}, () => now), null)
+  assert.equal(paymentAction({ ...order, status: 'confirmed' }, {}, () => now), null)
+  now = 200
+  assert.equal(paymentAction(order, {}, () => now), null)
+  await assert.rejects(action.run())
+  assert.equal(calls, 1)
+})
+
+test('Переходы разрешены только на заданные HTTPS-сайты, QR остаётся данными', async () => {
+  const expires_at = new Date(Date.now() + 60000).toISOString()
+  const action = data => ({ ...pending, next_action: { expires_at, ...data } })
+  const adapter = { redirectOrigins: ['https://bank.example'] }
+  for (const url of ['http://bank.example', 'https://bank.example.other', 'https://user@bank.example', 'javascript:alert(1)']) {
+    assert.throws(() => paymentAction(action({ type: 'redirect', url }), adapter))
+  }
+  assert.equal(paymentAction(action({ type: 'redirect', url: 'https://bank.example/pay' }), adapter).type, 'redirect')
+  assert.throws(() => paymentAction(action({ type: 'sdk', client_secret: 's', payload: 'q' }), adapter))
+  let rendered
+  const qr = paymentAction(action({ type: 'qr', payload: 'opaque://payment' }), {
+    renderQR: (value, holder) => { rendered = { value, holder } },
+  })
+  await qr.run('container')
+  assert.deepEqual(rendered, { value: 'opaque://payment', holder: 'container' })
+})
+
+test('Потеря обоих ответов, 409, 503 и перезагрузка оставляют прежний ключ без токена и тела', async () => {
+  const storage = session()
+  const keys = []
+  let code = 0
+  const request = async (url, options) => {
+    if (url === prefix + '/payment-methods') return reply(offer)
+    if (url !== prefix) return reply(pending)
+    keys.push(options.headers['Idempotency-Key'])
+    assert.deepEqual([...storage.data.values()], [keys[0]])
+    if (!code) throw new TypeError('lost')
+    return reply(pending, code)
+  }
+  const adapter = { tokenize: async () => 'opaque_token' }
+  const first = checkout(store, 'jwt', storage, request)
+  await first.methods()
+  await assert.rejects(first.submit('card', adapter))
+  assert.equal(keys.length, 2)
+  const reloaded = checkout(store, 'jwt', storage, request)
+  await reloaded.methods()
+  for (code of [409, 503, 400]) {
+    await assert.rejects(reloaded.submit('card', adapter))
+    assert.equal(reloaded.pending(), keys[0])
+  }
+  code = 201
+  await reloaded.submit('card', adapter)
+  assert.equal(new Set(keys).size, 1)
+  assert.deepEqual([...storage.data.values()], [pending.id])
+})
+
+test('Однозначный отказ 400 при первой попытке разрешает сменить способ', async () => {
+  const api = checkout(store, 'jwt', session(), async url =>
+    url === prefix ? reply({}, 400) : reply(offer))
+  await api.methods()
+  await assert.rejects(api.submit('qr', {}))
+  assert.ok(!api.pending())
+})

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -35,7 +34,7 @@ func matchesSnapshot(o *Order, d paymentv2.Data) bool {
 	return d.Valid() && d.Pair == o.Pair && d.ExternalOrderID == o.ID.String() &&
 		d.PaymentID != uuid.Nil && d.PaymentID == o.LatestPaymentID &&
 		d.AmountMinor == o.TotalCents && d.Currency == o.Currency &&
-		d.CaptureMode == "manual" && d.MethodID == "card" && d.PaymentVersion > 0 && d.OperationID != uuid.Nil
+		d.CaptureMode == o.CaptureMode && d.MethodID == o.MethodID && d.PaymentVersion > 0 && d.OperationID != uuid.Nil
 }
 
 // Consult the provider-independent API for gaps, for races with cancellation,
@@ -62,9 +61,12 @@ func (c *HTTPPaymentClient) executeV2(ctx context.Context, o *Order) (paymentRes
 	case authorize:
 		operation = create
 		request = paymentv2.Create{ExternalOrderID: o.ID.String(), PaymentID: o.LatestPaymentID,
-			AmountMinor: o.TotalCents, Currency: o.Currency, MethodID: "card", CaptureMode: "manual",
+			AmountMinor: o.TotalCents, Currency: o.Currency, MethodID: o.MethodID, CaptureMode: o.CaptureMode,
 			InstrumentToken: o.paymentMethod}
 	case capture, void, refund:
+		if operation == capture && o.CaptureMode != "manual" {
+			return paymentResult{}, errors.New("capture requires a manual payment")
+		}
 		request = map[string]string{"operation": operation}
 	default:
 		return paymentResult{}, errors.New("unexpected payment command")
@@ -87,26 +89,24 @@ func (c *HTTPPaymentClient) executeV2(ctx context.Context, o *Order) (paymentRes
 	return paymentResult{snapshot: &p}, nil
 }
 
-func (c *HTTPPaymentClient) requestV2(ctx context.Context, o *Order, op string, payload any) (paymentv2.Payment, int, error) {
-	var p paymentv2.Payment
-	token, ok := c.policy.Token(o.Pair, "payments."+op)
-	if !ok || !o.Valid() || scope.FromContext(ctx) != o.Pair || o.LatestPaymentID == uuid.Nil {
-		return p, 0, errors.New("no service grant for this payment")
+// The method lookup is a read-only POST. Only money-moving commands
+// carry the persisted operation key, never the basket discovery request.
+func (c *HTTPPaymentClient) doV2(ctx context.Context, pair scope.Pair, op, suffix, key string, payload, dst any) (int, error) {
+	if c.policy == nil || !pair.Valid() || scope.FromContext(ctx) != pair {
+		return 0, errors.New("invalid payment scope")
 	}
-	path := o.Path() + "/payments"
-	if op != create {
-		path += "/" + o.LatestPaymentID.String()
+	token, ok := c.policy.Token(pair, "payments."+op)
+	if !ok {
+		return 0, errors.New("no service grant for this payment")
 	}
+	path := pair.Path() + "/payments" + suffix
 	method := http.MethodGet
 	var body io.Reader
-	if op != "read" {
+	if payload != nil {
 		method = http.MethodPost
-		if op != create {
-			path += "/operations"
-		}
 		data, err := json.Marshal(payload)
 		if err != nil {
-			return p, 0, err
+			return 0, err
 		}
 		body = bytes.NewReader(data)
 	}
@@ -114,36 +114,67 @@ func (c *HTTPPaymentClient) requestV2(ctx context.Context, o *Order, op string, 
 	//nolint:gosec // Service configuration plus UUIDs and fixed path components. Redirects are disabled.
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
 	if err != nil {
-		return p, 0, err
+		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", o.paymentKey(o.command))
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
 	}
 	//nolint:gosec // Internal payment service with a validated base URL.
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return p, 0, err
+		return 0, err
 	}
 	defer common.CloseAndLog(resp.Body, c.logger, "payments v2")
 	code := resp.StatusCode
 	switch code {
 	case http.StatusOK, http.StatusAccepted, http.StatusPaymentRequired:
 	default:
-		return p, code, fmt.Errorf("payments returned HTTP %d", code)
+		return code, fmt.Errorf("payments returned HTTP %d", code)
 	}
-	d := json.NewDecoder(io.LimitReader(resp.Body, 65536))
+	const limit = 65536
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || len(raw) > limit {
+		return code, errors.New("invalid payment response")
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	if d.Decode(&p) != nil || d.Decode(&struct{}{}) != io.EOF || !matchesSnapshot(o, p.Data) ||
-		(p.Data.Status == "requires_action") != (p.NextAction != nil) {
+	if d.Decode(dst) != nil || d.Decode(&struct{}{}) != io.EOF {
+		return code, errors.New("invalid payment response")
+	}
+	return code, nil
+}
+
+func (c *HTTPPaymentClient) requestV2(ctx context.Context, o *Order, op string, payload any) (paymentv2.Payment, int, error) {
+	var p paymentv2.Payment
+	if o.LatestPaymentID == uuid.Nil {
+		return p, 0, errors.New("missing payment identity")
+	}
+	var suffix, key string
+	if op != create {
+		suffix = "/" + o.LatestPaymentID.String()
+		if op != "read" {
+			suffix += "/operations"
+		}
+	}
+	if op != "read" {
+		key = o.paymentKey(o.command)
+	}
+	code, err := c.doV2(ctx, o.Pair, op, suffix, key, payload, &p)
+	if err != nil {
+		return paymentv2.Payment{}, code, err
+	}
+	if !matchesSnapshot(o, p.Data) || (p.Data.Status == "requires_action") != (p.NextAction != nil) {
 		return paymentv2.Payment{}, code, errors.New("invalid payment snapshot")
 	}
 	payloadJSON, err := json.Marshal(p.Data)
 	if err != nil || !paymentscontract.ValidDataV2(payloadJSON) {
 		return paymentv2.Payment{}, code, errors.New("unexpected payment data")
 	}
-	if p.NextAction != nil && !validCardAction(p.NextAction) {
+	if p.NextAction != nil && !paymentv2.ValidAction(p.NextAction) {
 		return paymentv2.Payment{}, code, errors.New("invalid payment action")
 	}
 	if op == "read" {
@@ -159,21 +190,10 @@ func (c *HTTPPaymentClient) requestV2(ctx context.Context, o *Order, op string, 
 	return p, code, nil
 }
 
-func validCardAction(a *paymentv2.NextAction) bool {
-	if a.ExpiresAt.IsZero() || a.Payload != "" {
-		return false
-	}
-	if a.Type == "sdk" {
-		return a.ClientSecret != "" && a.URL == ""
-	}
-	u, err := url.Parse(a.URL)
-	return a.Type == "redirect" && a.ClientSecret == "" && err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
-}
-
 // A single version counter covers both channels. Pending responses retain
 // the operation identity until the corresponding final result arrives.
 func (o *Order) applySnapshot(d paymentv2.Data) error {
-	if !matchesSnapshot(o, d) {
+	if !matchesSnapshot(o, d) || (o.CaptureMode != "manual" && (d.Operation == capture || d.Status == "authorized")) {
 		return errors.New("payment does not match order")
 	}
 	if d.PaymentVersion <= o.paymentVersion || o.Status == OrderStatusFailed || o.Status == OrderStatusCancelled {
@@ -301,11 +321,22 @@ func (s *Service) ownerAction(ctx context.Context, o *Order) error {
 	if !o.Valid() || o.Status != OrderStatusPending || o.PaymentStatus != "requires_action" || o.CancellationPending {
 		return nil
 	}
-	p, err := s.readPayment(ctx, o)
+	p, readErr := s.readPayment(ctx, o)
+	// Cancellation, a webhook or a replacement attempt may have won while
+	// Payments was responding. Never hold an order lock across the HTTP call.
+	current, err := s.repo.getOwnedOrder(ctx, o.ID, o.UserID)
 	if err != nil {
 		return err
 	}
-	if p.Data.PaymentVersion == o.paymentVersion && p.NextAction != nil && p.NextAction.ExpiresAt.After(time.Now()) {
+	*o = *current
+	if o.Status != OrderStatusPending || o.PaymentStatus != "requires_action" || o.CancellationPending {
+		return nil
+	}
+	if readErr != nil {
+		return readErr
+	}
+	if matchesSnapshot(o, p.Data) && p.Data.PaymentVersion == o.paymentVersion &&
+		p.Data.OperationID == o.operationID && p.Data.Status == "requires_action" && paymentv2.ValidAction(p.NextAction) {
 		o.nextAction = p.NextAction
 	}
 	return nil

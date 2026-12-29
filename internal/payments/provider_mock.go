@@ -26,7 +26,20 @@ func NewMockProvider() *MockProvider {
 
 func (m *MockProvider) Name() ProviderName { return ProviderMock }
 
+func (*MockProvider) ValidateInstrument(method, mode, token string) bool {
+	return method == "qr" && mode == "automatic" && token == "" ||
+		method == "card" && mode == "manual" && (token == "" || validCardToken(token))
+}
+
 func (m *MockProvider) Authorize(_ context.Context, in *ProviderAuthorizeInput) (*ProviderResult, error) {
+	if in.MethodID != "" || in.CaptureMode != "" {
+		if !m.ValidateInstrument(in.MethodID, in.CaptureMode, in.PaymentMethod) {
+			return nil, errInvalidRequest
+		}
+		if in.CaptureMode == "automatic" {
+			return &ProviderResult{ProviderPaymentID: "mock:" + in.InternalPaymentID.String(), Status: PaymentStatusCaptured}, nil
+		}
+	}
 	if !shouldSucceed(m.AuthorizeSuccessRate) {
 		return nil, ErrPaymentAuthorizationFailed
 	}
@@ -34,7 +47,10 @@ func (m *MockProvider) Authorize(_ context.Context, in *ProviderAuthorizeInput) 
 	return &ProviderResult{ProviderPaymentID: ref, Status: PaymentStatusAuthorized}, nil
 }
 
-func (m *MockProvider) Capture(_ context.Context, _ *ProviderCaptureInput) (*ProviderResult, error) {
+func (m *MockProvider) Capture(_ context.Context, in *ProviderCaptureInput) (*ProviderResult, error) {
+	if in.CaptureMode != "" && in.CaptureMode != "manual" {
+		return nil, errInvalidRequest
+	}
 	if !shouldSucceed(m.CaptureSuccessRate) {
 		return nil, ErrPaymentCaptureFailed
 	}

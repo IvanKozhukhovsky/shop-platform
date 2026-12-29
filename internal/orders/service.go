@@ -17,6 +17,7 @@ import (
 
 	"shop-platform/internal/common/idempotency"
 	"shop-platform/internal/common/kafka"
+	"shop-platform/internal/common/paymentv2"
 	"shop-platform/internal/common/scope"
 )
 
@@ -27,7 +28,6 @@ var (
 	ErrCancellationPending  = errors.New("cancellation pending")
 	ErrPaymentUnavailable   = errors.New("payment operation not yet resolved")
 	currencyCode            = regexp.MustCompile(`^[A-Z]{3}$`)
-	methodToken             = regexp.MustCompile(`^pm_[A-Za-z0-9_]{1,250}$`)
 )
 
 type CatalogClient interface {
@@ -61,6 +61,13 @@ func checkoutFingerprint(req CreateOrderRequest) (checkout, error) {
 	if req.IdempotencyKey == "" {
 		return checkout{}, nil
 	}
+	// Hash both spellings of the card instrument exactly as legacy checkouts.
+	if req.MethodID == "card" {
+		req.MethodID = ""
+		if req.InstrumentToken != "" {
+			req.PaymentMethod, req.InstrumentToken = req.InstrumentToken, ""
+		}
+	}
 	req.Items = slices.Clone(req.Items)
 	slices.SortFunc(req.Items, func(a, b OrderItemRequest) int {
 		return bytes.Compare(a.ProductID[:], b.ProductID[:])
@@ -87,6 +94,39 @@ func (s *Service) offer(ctx context.Context, productID uuid.UUID) (int, string, 
 	return client.GetOffer(ctx, productID)
 }
 
+// Calculate a quote from the current offers for both method discovery and
+// checkout. A previous quote never authorizes a reservation at a stale price.
+func (s *Service) priceBasket(ctx context.Context, order *Order, items []OrderItemRequest) error {
+	if len(items) == 0 || (!order.Valid() && order.Currency != s.currency) {
+		return ErrInvalidOrder
+	}
+	seen := make(map[uuid.UUID]bool, len(items))
+	for _, item := range items {
+		if item.ProductID == uuid.Nil || seen[item.ProductID] || item.Qty <= 0 || item.Qty > math.MaxInt32 {
+			return ErrInvalidOrder
+		}
+		seen[item.ProductID] = true
+		price, currency, err := s.offer(ctx, item.ProductID)
+		if err != nil {
+			return fmt.Errorf("get product price: %w", err)
+		}
+		if order.Currency == "" {
+			order.Currency = currency
+		}
+		if !currencyCode.MatchString(currency) || order.Currency != currency || price < 0 || price > (math.MaxInt32-order.TotalCents)/item.Qty {
+			return ErrInvalidOrder
+		}
+		order.TotalCents += price * item.Qty
+		order.Items = append(order.Items, OrderItem{
+			OrderID: order.ID, ProductID: item.ProductID, Qty: item.Qty, PriceCents: price, Currency: currency,
+		})
+	}
+	if order.TotalCents == 0 {
+		return ErrInvalidOrder
+	}
+	return nil
+}
+
 func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *CreateOrderRequest) (*Order, error) {
 	if userID == uuid.Nil {
 		return nil, ErrInvalidOrder
@@ -96,6 +136,21 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 	pair := scope.FromContext(ctx)
 	if normalized.Currency == "" && !pair.Valid() {
 		normalized.Currency = s.currency
+	}
+	if !pair.Valid() && (req.MethodID != "" || req.InstrumentToken != "" || req.ExpectedAmountMinor != nil || len(req.PaymentMethod) > 255) {
+		return nil, ErrInvalidOrder
+	}
+	if normalized.MethodID == "" {
+		normalized.MethodID = "card"
+	}
+	if req.PaymentMethod != "" {
+		if normalized.MethodID != "card" || req.InstrumentToken != "" {
+			return nil, ErrInvalidOrder
+		}
+		normalized.InstrumentToken, normalized.PaymentMethod = req.PaymentMethod, ""
+	}
+	if !paymentv2.ValidMethodID(normalized.MethodID) || !paymentv2.ValidInstrumentToken(normalized.InstrumentToken) {
+		return nil, ErrInvalidOrder
 	}
 	fingerprint, err := checkoutFingerprint(normalized)
 	if err != nil {
@@ -117,38 +172,26 @@ func (s *Service) CreateOrder(ctx context.Context, userID uuid.UUID, req *Create
 			return existing, err
 		}
 	}
-	if len(req.Items) == 0 || (!pair.Valid() && normalized.Currency != s.currency) ||
-		(req.PaymentMethod != "" && !methodToken.MatchString(req.PaymentMethod)) {
-		return nil, ErrInvalidOrder
-	}
 	now := time.Now()
 	order := &Order{
 		Pair: pair, ID: uuid.New(), UserID: userID, Currency: normalized.Currency, CreatedAt: now, UpdatedAt: now,
-		orderState: orderState{Status: OrderStatusPending, paymentMethod: req.PaymentMethod},
+		MethodID: normalized.MethodID, CaptureMode: "manual",
+		orderState: orderState{Status: OrderStatusPending, paymentMethod: normalized.InstrumentToken},
 	}
-	seen := make(map[uuid.UUID]bool, len(req.Items))
-	for _, item := range req.Items {
-		if item.ProductID == uuid.Nil || seen[item.ProductID] || item.Qty <= 0 || item.Qty > math.MaxInt32 {
-			return nil, ErrInvalidOrder
-		}
-		seen[item.ProductID] = true
-		price, currency, err := s.offer(ctx, item.ProductID)
-		if err != nil {
-			return nil, fmt.Errorf("get product price: %w", err)
-		}
-		if order.Currency == "" {
-			order.Currency = currency
-		}
-		if !currencyCode.MatchString(currency) || order.Currency != currency || price < 0 || price > (math.MaxInt32-order.TotalCents)/item.Qty {
-			return nil, ErrInvalidOrder
-		}
-		order.TotalCents += price * item.Qty
-		order.Items = append(order.Items, OrderItem{
-			OrderID: order.ID, ProductID: item.ProductID, Qty: item.Qty, PriceCents: price, Currency: currency,
-		})
+	if err := s.priceBasket(ctx, order, req.Items); err != nil {
+		return nil, err
 	}
-	if order.TotalCents == 0 {
+	// A quote is a guard, never a source for the amount to charge.
+	if req.ExpectedAmountMinor != nil && (*req.ExpectedAmountMinor != order.TotalCents || req.Currency == "") {
 		return nil, ErrInvalidOrder
+	}
+	if pair.Valid() {
+		result, err := s.methods(ctx, paymentv2.MethodQuery{AmountMinor: order.TotalCents, Currency: order.Currency,
+			MethodID: order.MethodID, InstrumentToken: order.paymentMethod})
+		if err != nil {
+			return nil, err
+		}
+		order.CaptureMode = result.Methods[0].CaptureMode
 	}
 	data := map[string]interface{}{
 		"order_id": order.ID, "user_id": userID, "total_cents": order.TotalCents,

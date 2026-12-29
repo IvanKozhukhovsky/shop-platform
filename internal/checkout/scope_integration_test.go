@@ -82,18 +82,40 @@ func TestScopedCheckout(t *testing.T) {
 		return p
 	}
 	orderAccess := policy("buyer", "orders.create", "orders.read", "orders.cancel")
-	paymentAccess := policy("service", "payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund")
+	paymentAccess := policy("service", "payments.methods", "payments.create", "payments.read", "payments.capture", "payments.void", "payments.refund")
 
-	registry, err := payments.NewProviderRegistry()
+	repo := payments.NewRepository(pool, log)
+	manifest := map[string]any{"revision": 1, "actor_id": uuid.New(), "connections": []any{
+		map[string]any{"application_id": a.ApplicationID, "shop_id": a.ShopID, "connection_id": uuid.New(), "account_id": "store_a", "mode": "test", "provider": "mock", "enabled": true, "capabilities": []any{
+			map[string]any{"method_id": "card", "capture_mode": "manual", "currencies": []string{"EUR"}, "minimum_minor": 1, "maximum_minor": 10000},
+		}},
+		map[string]any{"application_id": b.ApplicationID, "shop_id": b.ShopID, "connection_id": uuid.New(), "account_id": "store_b", "mode": "test", "provider": "mock", "enabled": true, "capabilities": []any{
+			map[string]any{"method_id": "card", "capture_mode": "manual", "currencies": []string{"SGD"}, "minimum_minor": 1, "maximum_minor": 10000},
+			map[string]any{"method_id": "qr", "capture_mode": "automatic", "currencies": []string{"SGD"}, "minimum_minor": 2500, "maximum_minor": 10000},
+		}},
+	}}
+	raw, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	paymentSvc := payments.NewService(payments.NewRepository(pool, log), log, paymentMetrics(), 24*time.Hour, registry)
+	path := filepath.Join(t.TempDir(), "connections.json")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := repo.ConfigureConnections(ctx, paymentAccess, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paymentSvc := payments.NewService(repo, log, paymentMetrics(), 24*time.Hour, registry)
 	paymentRoutes := chi.NewRouter()
 	payments.NewHandler(paymentSvc, log, "", "").RegisterScopedRoutes(paymentRoutes, paymentAccess)
-	var paymentCalls atomic.Int32
+	var paymentCalls, lookups atomic.Int32
 	paymentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paymentCalls.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/payments/methods") {
+			lookups.Add(1)
+		} else {
+			paymentCalls.Add(1)
+		}
 		paymentRoutes.ServeHTTP(w, r)
 	}))
 	defer paymentServer.Close()
@@ -173,9 +195,30 @@ func TestScopedCheckout(t *testing.T) {
 	storeRequest(staff[a], b, "PUT", "/products/"+products[b].String(), `{"price_cents":1}`, 403)
 	badBasket := fmt.Sprintf(`{"currency":"EUR","payment_method":"pm_card_visa","items":[{"product_id":"%s","qty":1},{"product_id":"%s","qty":1}]}`, products[a], products[b])
 	storeRequest(buyer, a, "POST", "/orders", badBasket, 400)
+	for _, pair := range []scope.Pair{a, b} {
+		basket := fmt.Sprintf(`{"items":[{"product_id":"%s","qty":2}]}`, products[pair])
+		var methods paymentv2.Methods
+		body := storeRequest(buyer, pair, "POST", "/orders/payment-methods", basket, 200)
+		if err := json.Unmarshal(body, &methods); err != nil || methods.Pair != pair || methods.AmountMinor != 2*prices[pair] || methods.Currency != currencies[pair] {
+			t.Fatalf("unexpected quote %+v, err=%v", methods, err)
+		}
+		listed := map[string]string{}
+		for _, m := range methods.Methods {
+			listed[m.MethodID] = m.CaptureMode
+		}
+		if listed["card"] != "manual" || pair == a && len(listed) != 1 || pair == b && (len(listed) != 2 || listed["qr"] != "automatic") {
+			t.Fatalf("wrong store methods %v", listed)
+		}
+	}
+	for _, choice := range []string{`"method_id":"qr"`, `"method_id":"bank"`, `"method_id":"card","instrument_token":"4242424242424242"`, `"method_id":"card","cvc":"123"`, `"method_id":"card","currency":"EUR","expected_amount_minor":2000`} {
+		storeRequest(buyer, a, "POST", "/orders", fmt.Sprintf(`{%s,"items":[{"product_id":"%s","qty":2}]}`, choice, products[a]), 400)
+	}
+	if paymentCalls.Load() != 0 || lookups.Load() < 2 {
+		t.Fatal("checkout skipped preflight or sent a monetary operation")
+	}
 	var count int
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM orders.outbox").Scan(&count); err != nil || count != 0 {
-		t.Fatal("mixed basket reached reservation", err)
+		t.Fatal("invalid basket or method reached reservation", err)
 	}
 	request := func(user uuid.UUID, pair scope.Pair, method, suffix string, expected int) orders.OrderResponse {
 		t.Helper()
@@ -185,7 +228,11 @@ func TestScopedCheckout(t *testing.T) {
 		}
 		body := ""
 		if method == "POST" && suffix == "" {
-			body = fmt.Sprintf(`{"currency":"%s","payment_method":"pm_card_visa","items":[{"product_id":"%s","qty":2}]}`, currencies[pair], products[pair])
+			choice := `"payment_method":"pm_card_visa"` // compatibility with clients before explicit selection
+			if pair == b {
+				choice = `"method_id":"qr","expected_amount_minor":6600`
+			}
+			body = fmt.Sprintf(`{"currency":"%s",%s,"items":[{"product_id":"%s","qty":2}]}`, currencies[pair], choice, products[pair])
 		}
 		req := httptest.NewRequestWithContext(ctx, method, pair.Path()+"/orders"+suffix, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -270,8 +317,19 @@ func TestScopedCheckout(t *testing.T) {
 		verifyStore(pair, 1, quantities[pair]-2)
 		return paid
 	}
+	checks := lookups.Load()
 	first, second := buy(a), buy(b)
-	if first.ID == second.ID || first.LatestPaymentID == second.LatestPaymentID || paymentCalls.Load() != 4 {
+	if lookups.Load() != checks+2 {
+		t.Fatal("expected one method check per new checkout and none on replay")
+	}
+	if first.MethodID != "card" || first.CaptureMode != "manual" || second.MethodID != "qr" || second.CaptureMode != "automatic" {
+		t.Fatal("order lost payment choice")
+	}
+	var captures int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM payments.idempotency_keys WHERE payment_id=$1 AND operation='capture'`, second.LatestPaymentID).Scan(&captures); err != nil || captures != 0 {
+		t.Fatal("automatic checkout attempted a second charge", err)
+	}
+	if first.ID == second.ID || first.LatestPaymentID == second.LatestPaymentID || paymentCalls.Load() != 3 {
 		t.Fatal("non-isolated or duplicate charge")
 	}
 
@@ -324,7 +382,7 @@ func TestScopedCheckout(t *testing.T) {
 		request(other, b, op.method, ownB+op.suffix, 404)
 		request(buyer, b, op.method, ownA+op.suffix, 404)
 	}
-	if paymentCalls.Load() != 4 {
+	if paymentCalls.Load() != 3 {
 		t.Fatal("foreign request reached Payments")
 	}
 	storeRequest(staff[a], a, "PUT", "/products/"+products[a].String(), `{"price_cents":2100}`, 200)
@@ -342,7 +400,7 @@ func TestScopedCheckout(t *testing.T) {
 	if got := request(buyer, b, "GET", ownB, 200); got.Status != "confirmed" || got.PaymentStatus != "captured" {
 		t.Fatal("other shop changed after refund")
 	}
-	if paymentCalls.Load() != 5 {
+	if paymentCalls.Load() != 4 {
 		t.Fatal("unexpected payment operation count")
 	}
 }

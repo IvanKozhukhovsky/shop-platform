@@ -1,0 +1,143 @@
+import { checkout, CheckoutError, paymentAction } from './checkout.mjs'
+import { store, adapter } from './config.mjs'
+
+const el = id => document.getElementById(id)
+const names = { card: 'Банковская карта', qr: 'Оплата по QR' }
+let api, timer, expiry, attempts = 0
+
+// Never consume a payment status, URL or secret from a return link.
+if (location.search || location.hash) history.replaceState(null, '', location.pathname)
+el('demo').hidden = store.gateway !== null
+for (const { name, qty } of store.items) {
+  const count = document.createElement('span')
+  count.textContent = qty + ' шт.'
+  el('items').append(name, count)
+}
+
+function amount(minor, currency) {
+  const format = new Intl.NumberFormat('ru-RU', { style: 'currency', currency })
+  el('amount').textContent = format.format(minor / 10 ** format.resolvedOptions().maximumFractionDigits)
+}
+
+function clearAction() {
+  clearTimeout(expiry)
+  el('action').hidden = true
+  el('action').onclick = null
+  el('qr').replaceChildren()
+}
+
+// One operation at a time. Never include a server/SDK exception in the UI.
+async function run(fn) {
+  clearTimeout(timer)
+  clearAction()
+  const controls = document.querySelectorAll('button, input')
+  controls.forEach(c => { c.disabled = true })
+  try {
+    await fn()
+  } catch (err) {
+    el('message').textContent = err instanceof CheckoutError ? err.message :
+      'Не удалось завершить действие. Проверьте подключение и статус заказа.'
+    if (api?.orderID()) {
+      el('refresh').hidden = false
+    } else if (el('methods').childElementCount) {
+      el('choose').hidden = false
+      if (api?.pending()) el('pay').textContent = 'Повторить тот же запрос'
+    }
+  } finally {
+    controls.forEach(c => { c.disabled = false })
+  }
+}
+
+async function display(order) {
+  amount(order.total_cents, order.currency)
+  el('number').hidden = false
+  el('number').textContent = 'Заказ ' + order.id
+  el('choose').hidden = true
+  el('refresh').hidden = false
+  el('title').textContent = 'Статус заказа'
+  const paid = order.status === 'confirmed' && order.payment_status === 'captured'
+  if (!order.cancellation_pending && (paid || ['failed', 'cancelled'].includes(order.status))) {
+    el('message').textContent = paid ? 'Оплата получена. Заказ подтверждён.' :
+      order.status === 'cancelled' ? 'Заказ отменён.' : 'Оплата не прошла.'
+    el('restart').hidden = false
+    return
+  }
+  const action = paymentAction(order, adapter)
+  if (action) {
+    expiry = setTimeout(() => {
+      clearAction()
+      el('message').textContent = 'Время подтверждения истекло. Обновите статус.'
+    }, Math.min(action.expires - Date.now(), 2 ** 31 - 1))
+    if (action.type === 'qr') {
+      el('message').textContent = 'Отсканируйте QR в приложении банка.'
+      await action.run(el('qr'))
+    } else {
+      el('message').textContent = 'Подтвердите оплату у платёжного провайдера.'
+      el('action').hidden = false
+      el('action').textContent = action.type === 'sdk' ? 'Подтвердить оплату' : 'Перейти к оплате'
+      el('action').onclick = () => run(async () => {
+        await action.run()
+        await refresh()
+      })
+      return
+    }
+  } else {
+    el('message').textContent = order.cancellation_pending ? 'Проверяем отмену…' : 'Ожидаем подтверждение магазина…'
+  }
+  if (++attempts <= 10) timer = setTimeout(() => run(refresh), 3000)
+}
+
+async function refresh() {
+  await display(await api.status())
+}
+
+async function start(token) {
+  api = checkout(store, token, sessionStorage)
+  if (api.orderID()) {
+    el('access').hidden = true
+    return refresh()
+  }
+  const quote = await api.methods()
+  el('access').hidden = true
+  amount(quote.amount_minor, quote.currency)
+  el('message').textContent = quote.methods.length ? '' : 'Для этой корзины пока нет способов оплаты.'
+  el('choose').hidden = quote.methods.length === 0
+  if (api.pending() && quote.methods.length) {
+    el('message').textContent = 'Предыдущий запрос не подтверждён. Проверьте заказ в магазине. Для повтора выберите тот же способ.'
+    el('pay').textContent = 'Повторить тот же запрос'
+  }
+  for (const method of quote.methods) {
+    const input = document.createElement('input')
+    input.type = 'radio'
+    input.name = 'method'
+    input.value = method.method_id
+    input.required = true
+    const label = document.createElement('label')
+    label.append(input, names[method.method_id] ?? method.method_id)
+    el('methods').append(label)
+  }
+}
+
+el('choose').onsubmit = event => {
+  event.preventDefault()
+  const method = new FormData(event.currentTarget).get('method')
+  el('choose').hidden = true
+  el('message').textContent = 'Оформляем заказ…'
+  run(async () => display(await api.submit(method, adapter)))
+}
+el('refresh').onclick = () => run(refresh)
+el('restart').onclick = () => { api.reset(); location.reload() }
+el('access').onsubmit = event => {
+  event.preventDefault()
+  const input = el('jwt')
+  const token = input.value.trim()
+  input.value = ''
+  run(() => start(token))
+}
+
+if (store.gateway === null) {
+  run(() => start('local-demo'))
+} else {
+  el('message').textContent = 'После обновления страницы потребуется снова войти.'
+  el('access').hidden = false
+}

@@ -23,10 +23,12 @@ const (
 type Order struct {
 	nextAction *paymentv2.NextAction
 	scope.Pair
-	ID         uuid.UUID
-	UserID     uuid.UUID
-	TotalCents int
-	Currency   string
+	ID          uuid.UUID
+	UserID      uuid.UUID
+	TotalCents  int
+	MethodID    string
+	CaptureMode string
+	Currency    string
 	orderState
 	Items     []OrderItem
 	CreatedAt time.Time
@@ -72,10 +74,19 @@ type OutboxRecord struct {
 
 // CreateOrderRequest represents a request to create an order
 type CreateOrderRequest struct {
-	IdempotencyKey string             `json:"-"`
-	Currency       string             `json:"currency,omitempty"`
-	PaymentMethod  string             `json:"payment_method,omitempty"`
-	Items          []OrderItemRequest `json:"items"`
+	IdempotencyKey      string             `json:"-"`
+	Currency            string             `json:"currency,omitempty"`
+	PaymentMethod       string             `json:"payment_method,omitempty"`
+	MethodID            string             `json:"method_id,omitempty"`
+	InstrumentToken     string             `json:"instrument_token,omitempty"`
+	ExpectedAmountMinor *int               `json:"expected_amount_minor,omitempty"`
+	Items               []OrderItemRequest `json:"items"`
+}
+
+// PaymentMethodsRequest contains only a basket. Orders always computes its price.
+type PaymentMethodsRequest struct {
+	Currency string             `json:"currency,omitempty"`
+	Items    []OrderItemRequest `json:"items"`
 }
 
 // OrderItemRequest represents a single item in order creation request
@@ -94,6 +105,8 @@ type OrderResponse struct {
 	Status              string                `json:"status"`
 	TotalCents          int                   `json:"total_cents"`
 	Currency            string                `json:"currency"`
+	MethodID            string                `json:"method_id,omitempty"`
+	CaptureMode         string                `json:"capture_mode,omitempty"`
 	PaymentStatus       string                `json:"payment_status,omitempty"`
 	CancellationPending bool                  `json:"cancellation_pending"`
 	ClientSecret        string                `json:"client_secret,omitempty"`
@@ -143,9 +156,15 @@ func (o *Order) ToResponse() OrderResponse {
 		CreatedAt:           o.CreatedAt,
 		UpdatedAt:           o.UpdatedAt,
 	}
+	if o.Valid() {
+		resp.MethodID, resp.CaptureMode = o.MethodID, o.CaptureMode
+	}
 	if o.Status == OrderStatusPending && !o.CancellationPending && o.PaymentStatus == "requires_action" {
-		resp.ClientSecret, resp.NextActionURL = o.clientSecret, o.nextActionURL
-		resp.NextAction = o.nextAction
+		if o.Valid() {
+			resp.NextAction = o.nextAction
+		} else {
+			resp.ClientSecret, resp.NextActionURL = o.clientSecret, o.nextActionURL
+		}
 	}
 	return resp
 }

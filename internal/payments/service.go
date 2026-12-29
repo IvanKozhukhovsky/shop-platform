@@ -126,6 +126,14 @@ func (s *Service) run(ctx context.Context, op *operation) (err error) {
 	}
 	input := &ProviderInput{OperationID: op.ID, InternalPaymentID: p.ID, OrderID: p.OrderID,
 		AmountCents: p.AmountCents, Currency: p.Currency, ProviderPaymentID: p.TransactionID, PaymentMethod: p.PaymentMethod}
+	if p.Valid() {
+		if _, supported := adapterMethod(prov.Name(), p.MethodID, p.CaptureMode); !supported ||
+			(op.Kind == authorize && !prov.ValidateInstrument(p.MethodID, p.CaptureMode, p.PaymentMethod)) {
+			return errConnection
+		}
+		input.MethodID, input.CaptureMode = p.MethodID, p.CaptureMode
+		input.legacyMethodForm = op.Kind == authorize && !op.explicitMethod
+	}
 	var result *ProviderResult
 	switch op.Kind {
 	case authorize:

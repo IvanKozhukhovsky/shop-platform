@@ -18,6 +18,7 @@ import (
 const (
 	openapi    = "../../openapi/payments-v2.yaml"
 	collection = "/api/v2/applications/{application_id}/shops/{shop_id}/payments"
+	methods    = collection + "/methods"
 	item       = collection + "/{payment_id}"
 	commands   = item + "/operations"
 )
@@ -233,6 +234,7 @@ func TestOperationBoundaries(t *testing.T) {
 	c := load(t)
 	if !reflect.DeepEqual(c.api["security"], []any{object{"serviceIdentity": []any{}}}) ||
 		at(t, c.api, "components", "securitySchemes", "serviceIdentity")["scheme"] != "bearer" ||
+		at(t, c.api, "paths", methods, "post")["x-required-permission"] != "payments.methods" ||
 		at(t, c.api, "paths", collection, "post")["x-required-permission"] != "payments.create" ||
 		at(t, c.api, "paths", item, "get")["x-required-permission"] != "payments.read" ||
 		!reflect.DeepEqual(at(t, c.api, "paths", commands, "post", "x-permissions-by-operation"), object{
@@ -240,9 +242,9 @@ func TestOperationBoundaries(t *testing.T) {
 		}) {
 		t.Fatal("missing application identity or operation permissions")
 	}
-	for _, route := range []string{collection, item, commands} {
+	for _, route := range []string{collection, item, commands, methods} {
 		parameters := []any{object{"$ref": "#/components/parameters/Application"}, object{"$ref": "#/components/parameters/Shop"}}
-		if route != collection {
+		if route != collection && route != methods {
 			parameters = append(parameters, object{"$ref": "#/components/parameters/Payment"})
 		}
 		if !reflect.DeepEqual(at(t, c.api, "paths", route)["parameters"], parameters) {
@@ -270,6 +272,28 @@ func TestOperationBoundaries(t *testing.T) {
 			t.Errorf("%s accepted a response to a different command", tc.route)
 		}
 	}
+}
+
+func TestMethodDiscoveryContract(t *testing.T) {
+	c := load(t)
+	query := c.schema(t, "paths", methods, "post", "requestBody", "content", "application/json", "schema")
+	validate(t, query, object{"amount_minor": 2000, "currency": "SGD"})
+	validate(t, query, object{"amount_minor": 2000, "currency": "SGD", "method_id": "card", "instrument_token": "opaque_session"})
+	for _, key := range []string{"instrument_token", "connection_id", "account_id", "card_number", "cvc", "capture_mode"} {
+		if query.Validate(object{"amount_minor": 2000, "currency": "SGD", key: "value"}) == nil {
+			t.Fatalf("accepted unexpected %s", key)
+		}
+	}
+	schema := c.response(t, methods, "post", 200)
+	method := object{"method_id": "qr", "capture_mode": "automatic", "instrument_required": false}
+	response := object{"application_id": "00000001-0000-4000-8000-000000000001", "shop_id": "00000002-0000-4000-8000-000000000001", "amount_minor": 2000, "currency": "SGD", "methods": []any{method}}
+	validate(t, schema, response)
+	method["account_id"] = "internal"
+	if schema.Validate(response) == nil {
+		t.Fatal("internal account exposed")
+	}
+	response["methods"] = []any{}
+	validate(t, schema, response)
 }
 
 func TestContractRejectsMalformedPayloads(t *testing.T) {

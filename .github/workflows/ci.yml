@@ -111,6 +111,9 @@ jobs:
       - name: Run tests
         run: go test -v -race -coverprofile=coverage.out ./...
 
+      - name: Test browser checkout flow
+        run: node --test examples/store-checkout/*.test.mjs
+
       - name: Gateway /health load baseline
         run: bash scripts/ci-gateway-health-baseline.sh
 

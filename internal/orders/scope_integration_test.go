@@ -197,6 +197,13 @@ func (c *storeCatalog) GetOffer(_ context.Context, id uuid.UUID) (int, string, e
 	return c.price, "USD", nil
 }
 
+type cardClient struct{ mockPaymentClient }
+
+func (*cardClient) Methods(ctx context.Context, q paymentv2.MethodQuery) (paymentv2.Methods, error) {
+	return paymentv2.Methods{Pair: scope.FromContext(ctx), AmountMinor: q.AmountMinor, Currency: q.Currency,
+		Methods: []paymentv2.Method{{MethodID: "card", CaptureMode: "manual"}}}, nil
+}
+
 func TestCheckoutOfferSnapshot(t *testing.T) {
 	pool := testutil.Postgres(t, "orders")
 	log := zap.NewNop()
@@ -205,7 +212,7 @@ func TestCheckoutOfferSnapshot(t *testing.T) {
 	repo := NewScopedRepository(pool, log, []scope.Pair{pair})
 	catalog := &storeCatalog{eurProduct: uuid.New(), price: 251}
 	metrics := &Metrics{ordersCreatedTotal: prometheus.NewCounter(prometheus.CounterOpts{Name: "created"})}
-	svc := NewService(repo, log, metrics, nil, catalog, "USD")
+	svc := NewService(repo, log, metrics, &cardClient{}, catalog, "USD")
 	user := uuid.New()
 	req := &CreateOrderRequest{IdempotencyKey: "same", Items: []OrderItemRequest{{ProductID: catalog.eurProduct, Qty: 2}, {ProductID: uuid.New(), Qty: 1}}}
 	if _, err := svc.CreateOrder(ctx, user, req); !errors.Is(err, ErrInvalidOrder) {

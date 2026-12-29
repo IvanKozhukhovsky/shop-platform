@@ -40,6 +40,7 @@ type operation struct {
 	Payment              *Payment
 	Code                 int
 	Response             PaymentResponse
+	explicitMethod       bool
 }
 
 type stateConflict struct{ Status PaymentStatus }
@@ -70,8 +71,8 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 				op.PaymentID = uuid.New()
 			}
 			tag, err := tx.Exec(ctx, `INSERT INTO payments.idempotency_keys
-               (key,operation,request_hash,payment_id,response_status,response_body,application_id,shop_id)
-               VALUES ($1,$2,$3,$4,0,'{}',$5,$6) ON CONFLICT DO NOTHING`, op.Key, op.Kind, op.Hash, op.PaymentID, op.ApplicationID, op.ShopID)
+               (key,operation,request_hash,payment_id,response_status,response_body,application_id,shop_id,explicit_method)
+               VALUES ($1,$2,$3,$4,0,'{}',$5,$6,$7) ON CONFLICT DO NOTHING`, op.Key, op.Kind, op.Hash, op.PaymentID, op.ApplicationID, op.ShopID, op.Valid() && op.Kind == authorize)
 			if err != nil {
 				return err
 			}
@@ -82,9 +83,9 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 		var busy, expired, replayExpired bool
 		err := tx.QueryRow(ctx, `SELECT COALESCE(request_hash,''),COALESCE(operation,''),operation_id,
            COALESCE(payment_id,'00000000-0000-0000-0000-000000000000'::uuid),
-           response_status,response_body,COALESCE(retry_at>now(),false),created_at < now()-interval '23 hours',COALESCE(expires_at<=now(),false)
+           response_status,response_body,COALESCE(retry_at>now(),false),created_at < now()-interval '23 hours',COALESCE(expires_at<=now(),false),explicit_method
            FROM payments.idempotency_keys WHERE key=$1 AND application_id=$2 AND shop_id=$3 FOR UPDATE`, op.Key, op.ApplicationID, op.ShopID).
-			Scan(&hash, &kind, &op.ID, &op.PaymentID, &op.Code, &body, &busy, &expired, &replayExpired)
+			Scan(&hash, &kind, &op.ID, &op.PaymentID, &op.Code, &body, &busy, &expired, &replayExpired, &op.explicitMethod)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errBusy
 		}
@@ -107,7 +108,7 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 				if op.V2.Data.Pair != op.Pair || op.V2.Data.PaymentID != op.PaymentID || op.V2.Data.OperationID != op.ID {
 					return errConflict
 				}
-				if op.V2.Data.Status == "requires_action" && (op.V2.NextAction == nil || !op.V2.NextAction.ExpiresAt.After(time.Now())) {
+				if !validSnapshotAction(op.V2) {
 					return &stateConflict{PaymentStatusRequiresAction}
 				}
 				return nil
@@ -127,16 +128,18 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 			if err != nil {
 				return err
 			}
-			if c.Provider == ProviderStripe && !stripeMethod.MatchString(req.PaymentMethod) {
+			if !op.Valid() && c.Provider == ProviderStripe && !stripeMethod.MatchString(req.PaymentMethod) {
 				return ErrPaymentMethodRequired
 			}
+			method, mode := "card", "manual"
 			var external *string
 			if op.Valid() {
 				external = &op.Create.ExternalOrderID
+				method, mode = op.Create.MethodID, op.Create.CaptureMode
 			}
-			tag, err := tx.Exec(ctx, `INSERT INTO payments.payments(id,order_id,amount_cents,currency,provider_name,payment_method,application_id,shop_id,external_order_id,connection_id,account_id)
-                VALUES($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,$9,NULLIF($10::uuid,'00000000-0000-0000-0000-000000000000'),NULLIF($11,'')) ON CONFLICT DO NOTHING`,
-				op.PaymentID, req.OrderID, req.AmountCents, req.Currency, c.Provider, req.PaymentMethod, op.ApplicationID, op.ShopID, external, c.ID, c.Account)
+			tag, err := tx.Exec(ctx, `INSERT INTO payments.payments(id,order_id,amount_cents,currency,provider_name,payment_method,application_id,shop_id,external_order_id,connection_id,account_id,method_id,capture_mode)
+                VALUES($1,$2,$3,$4,$5,NULLIF($6,''),$7,$8,$9,NULLIF($10::uuid,'00000000-0000-0000-0000-000000000000'),NULLIF($11,''),$12,$13) ON CONFLICT DO NOTHING`,
+				op.PaymentID, req.OrderID, req.AmountCents, req.Currency, c.Provider, req.PaymentMethod, op.ApplicationID, op.ShopID, external, c.ID, c.Account, method, mode)
 			if err != nil {
 				return err
 			}
@@ -148,7 +151,10 @@ func (s *Service) reserve(ctx context.Context, op *operation, req *AuthorizeRequ
 		if err != nil {
 			return err
 		}
-		if !allowed(op.Kind, p.Status) {
+		if op.Create != nil && (op.Create.MethodID != p.MethodID || op.Create.CaptureMode != p.CaptureMode) {
+			return errConflict
+		}
+		if !allowed(op.Kind, p.Status) || (op.Kind == capture && p.CaptureMode != "manual") {
 			return &stateConflict{p.Status}
 		}
 		op.Payment = p
@@ -181,7 +187,7 @@ func (s *Service) complete(ctx context.Context, op *operation, result *ProviderR
 		if err != nil {
 			return err
 		}
-		if !allowed(op.Kind, p.Status) {
+		if !allowed(op.Kind, p.Status) || (op.Kind == capture && p.CaptureMode != "manual") {
 			return &stateConflict{p.Status}
 		}
 		if op.Kind == refund {

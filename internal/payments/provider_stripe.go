@@ -35,6 +35,10 @@ func NewStripeProvider(secretKey, apiBase string) *StripeProvider {
 
 func (*StripeProvider) Name() ProviderName { return ProviderStripe }
 
+func (*StripeProvider) ValidateInstrument(method, mode, token string) bool {
+	return method == "card" && mode == "manual" && validCardToken(token)
+}
+
 type stripeObject struct {
 	ID               string `json:"id"`
 	PaymentIntent    string `json:"payment_intent"`
@@ -120,7 +124,8 @@ func (obj *stripeObject) refundResult() (*ProviderResult, error) {
 }
 
 func (s *StripeProvider) Authorize(ctx context.Context, in *ProviderAuthorizeInput) (*ProviderResult, error) {
-	if !stripeMethod.MatchString(in.PaymentMethod) {
+	scoped := in.MethodID != "" || in.CaptureMode != ""
+	if scoped && !s.ValidateInstrument(in.MethodID, in.CaptureMode, in.PaymentMethod) || !stripeMethod.MatchString(in.PaymentMethod) {
 		return nil, ErrPaymentMethodRequired
 	}
 	form := url.Values{
@@ -133,9 +138,12 @@ func (s *StripeProvider) Authorize(ctx context.Context, in *ProviderAuthorizeInp
 	}
 	if s.returnURL != "" {
 		form.Set("return_url", s.returnURL)
-	} else {
+	} else if !scoped || in.legacyMethodForm {
 		form.Set("automatic_payment_methods[enabled]", "true")
 		form.Set("automatic_payment_methods[allow_redirects]", "never")
+	}
+	if scoped && !in.legacyMethodForm {
+		form.Set("payment_method_types[]", "card")
 	}
 	obj, err := s.request(ctx, "/v1/payment_intents", form, in.OperationID, ErrPaymentAuthorizationFailed)
 	if err != nil {
@@ -147,7 +155,13 @@ func (s *StripeProvider) Authorize(ctx context.Context, in *ProviderAuthorizeInp
 	if obj.Status == "requires_payment_method" {
 		return nil, ErrPaymentAuthorizationFailed
 	}
-	return obj.intentResult()
+	result, err := obj.intentResult()
+	if scoped && err == nil && result.NextActionURL != "" {
+		// Stripe may include a client secret alongside the redirect. Publish
+		// just the redirect to v2 clients, preserving the legacy v1 response.
+		result.ClientSecret = ""
+	}
+	return result, err
 }
 
 func (s *StripeProvider) changeIntent(ctx context.Context, in *ProviderInput, action string, decline error) (*stripeObject, error) {
@@ -171,6 +185,9 @@ func (s *StripeProvider) changeIntent(ctx context.Context, in *ProviderInput, ac
 }
 
 func (s *StripeProvider) Capture(ctx context.Context, in *ProviderCaptureInput) (*ProviderResult, error) {
+	if in.CaptureMode != "" && in.CaptureMode != "manual" {
+		return nil, errInvalidRequest
+	}
 	obj, err := s.changeIntent(ctx, in, "capture", ErrPaymentCaptureFailed)
 	if err != nil {
 		return nil, err

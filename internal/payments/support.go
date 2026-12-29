@@ -42,6 +42,7 @@ type observation struct {
 	pair                   scope.Pair
 	connectionID           uuid.UUID
 	accountID              string
+	captureMode            string
 	intent, refundID, kind string
 	version                int64
 	code                   int
@@ -56,7 +57,7 @@ const pageSize = 8
 
 func (r *Repository) supportPage(ctx context.Context, pair scope.Pair, provider string, id, after uuid.UUID) ([]observation, error) {
 	rows, err := r.db.Query(ctx, `SELECT p.id,p.provider_name,p.status,p.amount_cents,p.currency,p.payment_version,
-        COALESCE(p.connection_id,$6::uuid),COALESCE(p.account_id,''),
+        COALESCE(p.connection_id,$6::uuid),COALESCE(p.account_id,''),p.capture_mode,
         COALESCE(p.transaction_id,''),COALESCE(p.refund_id,''),COALESCE(k.operation_id,$6::uuid),
         COALESCE(k.operation,''),COALESCE(k.response_status,-1),
         COALESCE(k.lease_id IS NOT NULL AND k.retry_at>now(),false),
@@ -79,7 +80,7 @@ func (r *Repository) supportPage(ctx context.Context, pair scope.Pair, provider 
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (observation, error) {
 		x := observation{pair: pair}
 		err := row.Scan(&x.PaymentID, &x.Provider, &x.LocalStatus, &x.AmountMinor, &x.Currency, &x.version,
-			&x.connectionID, &x.accountID,
+			&x.connectionID, &x.accountID, &x.captureMode,
 			&x.intent, &x.refundID, &x.OperationID, &x.kind, &x.code, &x.busy, &x.AgeSeconds, &x.PendingDelivery)
 		return x, err
 	})
@@ -192,7 +193,7 @@ func (s *Service) compareProvider(ctx context.Context, x *observation) string {
 	if result.Status == PaymentStatusVoided && x.kind != void {
 		result.Status = PaymentStatusFailed
 	}
-	if _, _, _, err := outcome(x.kind, result.Status, x.declined); err != nil {
+	if _, _, _, err := outcome(x.kind, x.captureMode, result.Status, x.declined); err != nil {
 		return "mismatch"
 	}
 	x.result = result
@@ -250,7 +251,7 @@ func (x *observation) restore(ctx context.Context, tx pgx.Tx, pair scope.Pair) e
 	}
 	if p.Version != x.version || p.Status != x.LocalStatus || p.AmountCents != x.AmountMinor || p.Currency != x.Currency ||
 		p.TransactionID != x.intent || p.RefundID != x.refundID || p.ProviderName != x.Provider ||
-		p.ConnectionID != x.connectionID || p.AccountID != x.accountID {
+		p.ConnectionID != x.connectionID || p.AccountID != x.accountID || p.CaptureMode != x.captureMode {
 		return nil
 	}
 	if code == 202 {

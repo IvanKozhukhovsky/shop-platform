@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/google/uuid"
@@ -60,7 +59,7 @@ func (r *Repository) snapshot(ctx context.Context, pair scope.Pair, id uuid.UUID
 	if err != nil {
 		return snapshot, err
 	}
-	if snapshot.Data.Pair != pair || snapshot.Data.PaymentID != id || (snapshot.NextAction != nil && !time.Now().Before(snapshot.NextAction.ExpiresAt)) {
+	if snapshot.Data.Pair != pair || snapshot.Data.PaymentID != id || !validSnapshotAction(snapshot) {
 		return snapshot, errBusy
 	}
 	return snapshot, nil
@@ -82,7 +81,11 @@ func settleV2(ctx context.Context, tx pgx.Tx, p *Payment, status PaymentStatus, 
 	return finishV2(ctx, tx, p, &op, &ProviderResult{Status: status}, declined)
 }
 
-func outcome(kind string, status PaymentStatus, declined bool) (string, string, int, error) {
+func outcome(kind, mode string, status PaymentStatus, declined bool) (string, string, int, error) {
+	if (mode != "manual" && mode != "automatic") ||
+		(mode == "automatic" && (kind == capture || status == PaymentStatusAuthorized)) {
+		return "", "", 0, errors.New("provider result does not match capture mode")
+	}
 	switch {
 	case status == PaymentStatusProcessing && (kind == authorize || kind == capture || kind == void),
 		status == PaymentStatusRequiresAction && kind == authorize, status == PaymentStatusRefundPending && kind == refund:
@@ -93,7 +96,8 @@ func outcome(kind string, status PaymentStatus, declined bool) (string, string, 
 		return "declined", "payment.refund_failed", http.StatusPaymentRequired, nil
 	case status == PaymentStatusFailed && (kind == capture || kind == authorize):
 		return "declined", "payment.failed", http.StatusPaymentRequired, nil
-	case kind == authorize && status == PaymentStatusAuthorized, kind == capture && status == PaymentStatusCaptured,
+	case kind == authorize && status == PaymentStatusAuthorized, kind == authorize && mode == "automatic" && status == PaymentStatusCaptured,
+		kind == capture && status == PaymentStatusCaptured,
 		kind == void && status == PaymentStatusVoided, kind == refund && status == PaymentStatusRefunded:
 		return "succeeded", "payment." + string(status), http.StatusOK, nil
 	default:
@@ -101,22 +105,27 @@ func outcome(kind string, status PaymentStatus, declined bool) (string, string, 
 	}
 }
 
-func nextAction(result *ProviderResult) (*paymentv2.NextAction, error) {
-	if result.Status != PaymentStatusRequiresAction {
-		return nil, nil
+func validSnapshotAction(p paymentv2.Payment) bool {
+	if p.Data.Status == string(PaymentStatusRequiresAction) {
+		return paymentv2.ValidAction(p.NextAction)
 	}
-	// Limit client-side exposure independently of the PSP's authorization window.
-	action := &paymentv2.NextAction{ExpiresAt: time.Now().UTC().Add(15 * time.Minute)}
-	if result.NextActionURL != "" {
-		u, err := url.Parse(result.NextActionURL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-			return nil, errInvalidRequest
+	return p.NextAction == nil
+}
+
+func nextAction(result *ProviderResult) (*paymentv2.NextAction, error) {
+	action := result.NextAction
+	if result.NextActionURL != "" || result.ClientSecret != "" {
+		if action != nil {
+			return nil, errors.New("ambiguous provider action")
 		}
-		action.Type, action.URL = "redirect", result.NextActionURL
-	} else if result.ClientSecret != "" {
-		action.Type, action.ClientSecret = "sdk", result.ClientSecret
-	} else {
-		return nil, errors.New("provider did not supply a next action")
+		// The legacy adapter fields do not include an expiry.
+		action = &paymentv2.NextAction{Type: "sdk", ClientSecret: result.ClientSecret, URL: result.NextActionURL, ExpiresAt: time.Now().UTC().Add(15 * time.Minute)}
+		if result.NextActionURL != "" {
+			action.Type = "redirect"
+		}
+	}
+	if (result.Status == PaymentStatusRequiresAction) != (action != nil) || (action != nil && !paymentv2.ValidAction(action)) {
+		return nil, errors.New("invalid provider action")
 	}
 	return action, nil
 }
@@ -124,7 +133,7 @@ func nextAction(result *ProviderResult) (*paymentv2.NextAction, error) {
 // Commit the operation snapshot, payment version and public event atomically.
 // No next action, instrument or service credential can enter the event payload.
 func finishV2(ctx context.Context, tx pgx.Tx, p *Payment, op *operation, result *ProviderResult, declined bool) error {
-	state, event, code, err := outcome(op.Kind, result.Status, declined)
+	state, event, code, err := outcome(op.Kind, p.CaptureMode, result.Status, declined)
 	if err != nil {
 		return err
 	}
