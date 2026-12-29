@@ -50,6 +50,7 @@ type orderState struct {
 	LatestPaymentID      uuid.UUID
 	PaymentStatus        string
 	paymentMethod        string
+	savedInstrumentID    uuid.UUID
 	clientSecret         string
 	nextActionURL        string
 	CancellationPending  bool
@@ -85,6 +86,7 @@ type CreateOrderRequest struct {
 	PaymentMethod       string             `json:"payment_method,omitempty"`
 	MethodID            string             `json:"method_id,omitempty"`
 	InstrumentToken     string             `json:"instrument_token,omitempty"`
+	SavedInstrumentID   uuid.UUID          `json:"saved_instrument_id,omitzero"`
 	ExpectedAmountMinor *int               `json:"expected_amount_minor,omitempty"`
 	Items               []OrderItemRequest `json:"items"`
 }

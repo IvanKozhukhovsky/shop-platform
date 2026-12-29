@@ -8,16 +8,20 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	"shop-platform/internal/common/scope"
 )
 
 // MethodQuery is read-only. Providing MethodID requests a preflight check
 // of one selection, including the opaque instrument if the method needs it.
 type MethodQuery struct {
-	AmountMinor     int    `json:"amount_minor"`
-	Currency        string `json:"currency"`
-	MethodID        string `json:"method_id,omitempty"`
-	InstrumentToken string `json:"instrument_token,omitempty"`
+	OwnerID           uuid.UUID `json:"owner_id,omitzero"`
+	SavedInstrumentID uuid.UUID `json:"saved_instrument_id,omitzero"`
+	AmountMinor       int       `json:"amount_minor"`
+	Currency          string    `json:"currency"`
+	MethodID          string    `json:"method_id,omitempty"`
+	InstrumentToken   string    `json:"instrument_token,omitempty"`
 }
 
 type Method struct {

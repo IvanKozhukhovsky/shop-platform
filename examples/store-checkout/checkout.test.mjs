@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID, webcrypto } from 'node:crypto'
 import { checkout, paymentAction, canRetry } from './checkout.mjs'
 import { store as sample } from './config.mjs'
+import { stripeAdapter } from './stripe.mjs'
 
 globalThis.crypto ??= webcrypto
 const store = { ...sample, gateway: 'https://shop.example' }
@@ -19,6 +20,74 @@ function session() {
   const data = new Map()
   return { data, getItem: k => data.get(k), setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) }
 }
+
+test('Согласие, Payment Element, повтор проверки сервером и отвязка без хранения секретов', async () => {
+  const storage = session()
+  const setup_id = randomUUID(), saved_instrument_id = randomUUID()
+  const card = { saved_instrument_id, brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2040 }
+  const clientSecret = 'seti_demo_secret_local'
+  const node = {}
+  let sdkCalls = 0, setups = 0, checks = 0, closed = 0
+  assert.throws(() => stripeAdapter('sk_test_abc'))
+  assert.throws(() => stripeAdapter('pk_live_abc'))
+  const stripe = stripeAdapter('pk_test_abc', async key => {
+    assert.equal(key, 'pk_test_abc')
+    const elements = {
+      create(type) {
+        assert.equal(type, 'payment')
+        return { mount: target => assert.equal(target, node), destroy: () => closed++ }
+      },
+    }
+    return {
+      elements(options) { assert.deepEqual(options, { clientSecret }); return elements },
+      async confirmSetup(options) {
+        assert.deepEqual(options, { elements, redirect: 'if_required' })
+        sdkCalls++
+        return { setupIntent: { status: 'succeeded', payment_method: 'pm_only_at_provider' } }
+      },
+    }
+  })
+  const request = async (url, options) => {
+    assert.equal(options.headers.Authorization, 'Bearer test-access')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.redirect, 'error')
+    assert.ok(!String(options.body).includes('secret'))
+    if (url === prefix + '/payment-methods') return reply(offer)
+    assert.ok(url.startsWith(prefix.slice(0, -7) + '/payments/instruments/'))
+    const data = JSON.parse(options.body)
+    switch (url.split('/').at(-1)) {
+      case 'setup':
+        setups++
+        assert.deepEqual(data, { consent: true, currency: 'SGD' })
+        assert.ok(options.headers['Idempotency-Key'])
+        return reply({ setup_id, client_secret: clientSecret, expires_at: new Date(Date.now() + 60000).toISOString() })
+      case 'confirm':
+        assert.equal(sdkCalls, 1)
+        assert.deepEqual(data, { setup_id })
+        return ++checks === 1 ? reply({}, 409) : reply(card)
+      case 'list':
+        assert.deepEqual(data, {})
+        return reply({ instruments: [card] })
+      case 'detach':
+        assert.deepEqual(data, { saved_instrument_id })
+        return reply({}, 202)
+      default: assert.fail('unexpected route')
+    }
+  }
+  const api = checkout(store, 'test-access', storage, request)
+  await api.methods()
+  await assert.rejects(api.instruments.begin(false, stripe, node), /согласие/)
+  assert.equal(setups, 0)
+  const widget = await api.instruments.begin(true, stripe, node)
+  await assert.rejects(widget.finish(), error => error.status === 409)
+  assert.deepEqual(await widget.finish(), card)
+  widget.close()
+  assert.equal(closed, 1)
+  assert.equal(sdkCalls, 1)
+  assert.deepEqual(await api.instruments.list(), [card])
+  await api.instruments.detach(saved_instrument_id)
+  assert.equal(storage.data.size, 0)
+})
 
 test('Корзина без клиентской цены, выбор метода, повтор с тем же ключом и восстановление GET', async () => {
   const storage = session()

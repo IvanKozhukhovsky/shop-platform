@@ -24,11 +24,68 @@ export function checkout(store, jwt, storage, request = fetch) {
     !(origin.protocol === 'https:' || (origin.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(origin.hostname)))) {
     throw new CheckoutError('Проверьте адрес Gateway.')
   }
-  const base = origin.origin + '/api/v2/applications/' + app + '/shops/' + shop + '/orders'
+  const prefix = origin.origin + '/api/v2/applications/' + app + '/shops/' + shop
+  const base = prefix + '/orders'
   const key = 'checkout:' + app + ':' + shop
   const pendingKey = key + ':pending'
   const items = store.items.map(({ product_id, qty }) => ({ product_id, qty }))
   let quote, retry, submitting = false
+
+  async function instrument(operation, body, key) {
+    const headers = { Authorization: 'Bearer ' + jwt, 'Content-Type': 'application/json' }
+    if (key) headers['Idempotency-Key'] = key
+    const res = await request(prefix + '/payments/instruments/' + operation, {
+      method: 'POST', headers, body: JSON.stringify(body),
+      credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+      signal: AbortSignal.timeout(15000),
+    })
+    if (operation === 'detach' && [202, 204].includes(res.status)) return
+    if (res.status !== 200 || operation === 'detach') {
+      throw new CheckoutError('Не удалось обновить сохранённые карты. Проверьте список.', res.status)
+    }
+    return res.json()
+  }
+
+  const instruments = {
+    async list() {
+      const { instruments } = await instrument('list', {})
+      if (!Array.isArray(instruments) || instruments.some(c => !validID(c.saved_instrument_id) ||
+        !/^[0-9]{4}$/.test(c.last4) || !/^[a-zA-Z][a-zA-Z _-]{0,31}$/.test(c.brand) ||
+        !Number.isInteger(c.exp_month) || c.exp_month < 1 || c.exp_month > 12 || !Number.isInteger(c.exp_year))) {
+        throw new CheckoutError('Не удалось проверить список карт.')
+      }
+      return instruments
+    },
+    async begin(consent, adapter, container) {
+      if (consent !== true || !quote?.methods.some(m => m.method_id === 'card')) {
+        throw new CheckoutError('Для сохранения карты требуется ваше согласие.')
+      }
+      const setup = await instrument('setup', { currency: quote.currency, consent }, crypto.randomUUID())
+      const active = () => Date.parse(setup.expires_at) > Date.now()
+      if (!active() || !validID(setup.setup_id) || !setup.client_secret) throw new CheckoutError('Начните сохранение карты заново.')
+      const widget = await adapter.setup(setup.client_secret, container)
+      let confirmed = false, closed = false
+      return {
+        async finish() {
+          if (closed || !active()) throw new CheckoutError('Начните сохранение карты заново.')
+          if (!confirmed) {
+            await widget.confirm()
+            confirmed = true
+          }
+          // Only Payments can verify the setup and identify the card.
+          return instrument('confirm', { setup_id: setup.setup_id })
+        },
+        close() {
+          closed = true
+          widget.destroy()
+        },
+      }
+    },
+    async detach(id) {
+      if (!validID(id)) throw new CheckoutError('Проверьте выбранную карту.')
+      await instrument('detach', { saved_instrument_id: id })
+    },
+  }
 
   async function call(path, body, idempotencyKey) {
     const headers = { Authorization: 'Bearer ' + jwt }
@@ -70,12 +127,15 @@ export function checkout(store, jwt, storage, request = fetch) {
     return order
   }
 
-  async function submit(methodID, adapter) {
+  async function submit(methodID, adapter, savedID) {
     const method = quote?.methods.find(m => m.method_id === methodID)
     if (!method || (retry ? !canRetry(retry) : orderID())) throw new CheckoutError('Обновите доступные способы оплаты.')
     const body = retry ? { method_id: methodID } :
       { items, currency: quote.currency, method_id: methodID, expected_amount_minor: quote.amount_minor }
-    if (method.instrument_required) {
+    if (savedID !== undefined) {
+      if (!validID(savedID) || methodID !== 'card') throw new CheckoutError('Проверьте выбранную карту.')
+      body.saved_instrument_id = savedID
+    } else if (method.instrument_required) {
       const token = await adapter.tokenize(methodID)
       if (typeof token !== 'string' || new TextEncoder().encode(token).length > 1024 ||
           /[\s\p{Cc}]/u.test(token) || !/\p{L}/u.test(token)) {
@@ -114,7 +174,7 @@ export function checkout(store, jwt, storage, request = fetch) {
   }
 
   return {
-    orderID, status, pending,
+    orderID, status, pending, instruments,
     reset() {
       if (orderID()) storage.removeItem(attemptKey(orderID()))
       storage.removeItem(key)
@@ -134,11 +194,11 @@ export function checkout(store, jwt, storage, request = fetch) {
       quote = result
       return quote
     },
-    async submit(methodID, adapter) {
+    async submit(methodID, adapter, savedID) {
       if (submitting) throw new CheckoutError('Запрос уже выполняется.')
       submitting = true
       try {
-        return await submit(methodID, adapter)
+        return await submit(methodID, adapter, savedID)
       } finally {
         submitting = false
       }

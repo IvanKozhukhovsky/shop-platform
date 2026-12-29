@@ -29,6 +29,14 @@ button:hover { background: #104a36; }
 button:disabled { opacity: .6; cursor: progress; }
 .secondary { color: #174736; background: #eaf2ec; }
 .secondary:hover { background: #dbeae0; }
+#cards { margin-top: 20px; padding-top: 16px; border-top: 1px solid #dfe6de; }
+#cards summary { cursor: pointer; font-weight: 650; color: #17654a; }
+#save, #widget { margin-top: 16px; font-size: 14px; }
+#save label { display: flex; gap: 12px; cursor: pointer; }
+#save input { flex: none; }
+#saved div { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+#saved button { margin: 0; width: auto; font-size: 14px; padding: 9px; }
+#card-status { margin-bottom: 0; font-size: 14px; }
 :focus-visible { outline: 3px solid #9a6500; outline-offset: 3px; }
 #qr canvas, #qr svg { display: block; margin: auto; max-width: 100%; height: auto; }
 #qr canvas { image-rendering: pixelated; }

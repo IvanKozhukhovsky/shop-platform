@@ -39,16 +39,43 @@ func (*StripeProvider) ValidateInstrument(method, mode, token string) bool {
 	return method == "card" && mode == "manual" && validCardToken(token)
 }
 
+// Stripe explicitly returns customer:null after a detach. A truncated
+// response with no customer field is not proof that the link is gone.
+type stripeCustomer struct {
+	id       string
+	detached bool
+}
+
+func (c *stripeCustomer) UnmarshalJSON(raw []byte) error {
+	if string(raw) == "null" {
+		*c = stripeCustomer{detached: true}
+		return nil
+	}
+	var id string
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return err
+	}
+	*c = stripeCustomer{id: id}
+	return nil
+}
+
 type stripeObject struct {
-	ID               string `json:"id"`
-	PaymentIntent    string `json:"payment_intent"`
-	Status           string `json:"status"`
-	Amount           int    `json:"amount"`
-	AmountReceived   int    `json:"amount_received"`
-	AmountCapturable int    `json:"amount_capturable"`
-	Currency         string `json:"currency"`
-	ClientSecret     string `json:"client_secret"`
+	Customer         stripeCustomer `json:"customer"`
+	PaymentMethod    string         `json:"payment_method"`
+	Live             *bool          `json:"livemode"`
+	Usage            string         `json:"usage"`
+	Type             string         `json:"type"`
+	Card             stripeCard     `json:"card"`
+	ID               string         `json:"id"`
+	PaymentIntent    string         `json:"payment_intent"`
+	Status           string         `json:"status"`
+	Amount           int            `json:"amount"`
+	AmountReceived   int            `json:"amount_received"`
+	AmountCapturable int            `json:"amount_capturable"`
+	Currency         string         `json:"currency"`
+	ClientSecret     string         `json:"client_secret"`
 	Metadata         struct {
+		InternalSetupID   string `json:"internal_setup_id"`
 		InternalPaymentID string `json:"internal_payment_id"`
 		OrderID           string `json:"order_id"`
 	} `json:"metadata"`
@@ -142,14 +169,18 @@ func (s *StripeProvider) Authorize(ctx context.Context, in *ProviderAuthorizeInp
 		form.Set("automatic_payment_methods[enabled]", "true")
 		form.Set("automatic_payment_methods[allow_redirects]", "never")
 	}
-	if scoped && !in.legacyMethodForm {
+	if in.customer != "" {
+		form.Set("customer", in.customer)
+		form.Set("allowed_payment_method_types[]", "card")
+	} else if scoped && !in.legacyMethodForm {
 		form.Set("payment_method_types[]", "card")
 	}
 	obj, err := s.request(ctx, "/v1/payment_intents", form, in.OperationID, ErrPaymentAuthorizationFailed)
 	if err != nil {
 		return nil, err
 	}
-	if !obj.matches("", in.AmountCents, in.Currency, false) {
+	if !obj.matches("", in.AmountCents, in.Currency, false) ||
+		(in.customer != "" && (obj.Customer.id != in.customer || obj.PaymentMethod != in.PaymentMethod)) {
 		return nil, errStripeMismatch
 	}
 	if obj.Status == "requires_payment_method" {
@@ -241,6 +272,12 @@ func (s *StripeProvider) request(ctx context.Context, path string, form url.Valu
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Idempotency-Key", operationID.String())
+	}
+	// Pin the new card-saving flow to the API version that supports its
+	// allowlist. Keep the existing wire format for ordinary payment retries.
+	if path == "/v1/customers" || strings.HasPrefix(path, "/v1/setup_intents") ||
+		strings.HasPrefix(path, "/v1/payment_methods/") || form.Has("allowed_payment_method_types[]") {
+		req.Header.Set("Stripe-Version", "2026-12-16.endive")
 	}
 	req.SetBasicAuth(s.secretKey, "")
 	//nolint:gosec // The base URL is operator configuration, IDs are escaped and redirects are disabled.

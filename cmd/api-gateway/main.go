@@ -199,6 +199,7 @@ func newRouter(cfg *gateway.Config, log *zap.Logger, serviceName string) http.Ha
 		// do not mount the v1 aliases or the notification test endpoint.
 		if cfg.OrdersAccess != nil {
 			gateway.RegisterScopedOrders(r, cfg, log)
+			gateway.RegisterScopedInstruments(r, cfg, log)
 			gateway.RegisterScopedStore(r, cfg, log)
 			return
 		}

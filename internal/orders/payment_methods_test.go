@@ -73,6 +73,42 @@ func TestSelectedMethodMustMatchBasket(t *testing.T) {
 	}
 }
 
+func TestSavedInstrumentSelection(t *testing.T) {
+	p := scope.Pair{ApplicationID: uuid.New(), ShopID: uuid.New()}
+	ctx := scope.WithContext(t.Context(), p)
+	o := &Order{Pair: p, UserID: uuid.New(), TotalCents: 300, Currency: "EUR"}
+	id := uuid.New()
+	if q := o.selection("card", "pm_once", uuid.Nil); q.OwnerID != uuid.Nil || q.SavedInstrumentID != uuid.Nil {
+		t.Fatal("one-time payment leaked the owner")
+	}
+	q := o.selection("card", "", id)
+	if q.OwnerID != o.UserID || q.SavedInstrumentID != id || q.InstrumentToken != "" {
+		t.Fatal("incorrect saved selection")
+	}
+	result := paymentv2.Methods{Pair: p, AmountMinor: o.TotalCents, Currency: o.Currency, Methods: []paymentv2.Method{{MethodID: "card", CaptureMode: "manual", InstrumentRequired: true}}}
+	svc := &Service{paymentClient: methodStub{result: result}}
+	if _, err := svc.methods(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+	result.Methods[0].CaptureMode = "automatic"
+	if _, err := svc.methods(ctx, q); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatal("saved card accepted automatic capture", err)
+	}
+	for _, req := range []CreateOrderRequest{
+		{SavedInstrumentID: id},
+		{SavedInstrumentID: id, MethodID: "qr"},
+		{SavedInstrumentID: id, MethodID: "card", InstrumentToken: "pm_once"},
+		{SavedInstrumentID: id, MethodID: "card", PaymentMethod: "pm_once"},
+	} {
+		if _, err := svc.CreateOrder(ctx, o.UserID, &req); !errors.Is(err, ErrInvalidOrder) {
+			t.Fatal("ambiguous instrument accepted", err)
+		}
+	}
+	if _, err := svc.CreateOrder(t.Context(), o.UserID, &CreateOrderRequest{SavedInstrumentID: id}); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatal("saved card accepted without a store", err)
+	}
+}
+
 func TestAutomaticCapture(t *testing.T) {
 	o := pendingOrder()
 	o.Pair = scope.Pair{ApplicationID: uuid.New(), ShopID: uuid.New()}

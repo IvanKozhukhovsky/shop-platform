@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { store } from './config.mjs'
 
 const { application_id, shop_id } = store
-const prefix = '/api/v2/applications/' + application_id + '/shops/' + shop_id + '/orders'
+const base = '/api/v2/applications/' + application_id + '/shops/' + shop_id
+const prefix = base + '/orders'
+const instruments = base + '/payments/instruments/'
 const quote = {
   application_id, shop_id, amount_minor: 1980, currency: 'SGD',
   methods: [
@@ -15,9 +17,46 @@ const quote = {
   ],
 }
 const files = new Map([['/', 'text/html'], ['/style.css', 'text/css'],
-  ...['app', 'checkout', 'config', 'qr', 'vendor/qrcode'].map(name => ['/' + name + '.mjs', 'text/javascript'])])
+  ...['app', 'checkout', 'config', 'stripe', 'qr', 'vendor/qrcode'].map(name => ['/' + name + '.mjs', 'text/javascript'])])
 const orders = new Map()
 const keys = new Map()
+const setups = new Map()
+const cards = new Map()
+
+// In-memory, single-buyer provider simulator. No personal or card data.
+function instrument(path, input, key, send) {
+  const fields = (...names) => Object.keys(input).length === names.length && names.every(n => Object.hasOwn(input, n))
+  if (path === instruments + 'list' && fields()) return send(200, { instruments: [...cards.values()] })
+  if (path === instruments + 'setup' && fields('currency', 'consent') && key &&
+    input.consent === true && input.currency === quote.currency) {
+    let entry = [...setups.values()].find(s => s.key === key)
+    if (entry?.savedID) return send(409)
+    if (!entry) {
+      const setup_id = randomUUID()
+      entry = { key, data: { setup_id, client_secret: 'demo_' + randomUUID(), expires_at: new Date(Date.now() + 300000).toISOString() } }
+      setups.set(setup_id, entry)
+    }
+    return send(200, entry.data)
+  }
+  if (path === '/demo/confirm-card' && fields('client_secret')) {
+    const entry = [...setups.values()].find(s => s.data.client_secret === input.client_secret)
+    if (!entry || Date.parse(entry.data.expires_at) <= Date.now()) return send(409)
+    entry.confirmed = true
+    return send(204)
+  }
+  if (path === instruments + 'confirm' && fields('setup_id')) {
+    const entry = setups.get(input.setup_id)
+    if (!entry) return send(404)
+    if (!entry.confirmed || Date.parse(entry.data.expires_at) <= Date.now()) return send(409)
+    if (!entry.savedID) {
+      entry.savedID = randomUUID()
+      cards.set(entry.savedID, { saved_instrument_id: entry.savedID, brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2040 })
+    }
+    return cards.has(entry.savedID) ? send(200, cards.get(entry.savedID)) : send(404)
+  }
+  if (path === instruments + 'detach' && fields('saved_instrument_id')) return send(cards.delete(input.saved_instrument_id) ? 204 : 404)
+  return send(400)
+}
 
 function current(id) {
   const order = orders.get(id)
@@ -94,6 +133,7 @@ export const demo = createServer(async (req, res) => {
     }
     const input = JSON.parse(raw)
     if (path === '/demo/scan') return send(scan(input))
+    if (path === '/demo/confirm-card' || path.startsWith(instruments)) return instrument(path, input, req.headers['idempotency-key'], send)
     if (path === prefix + '/payment-methods') {
       if (input.order_id && !current(input.order_id)?.can_retry) return send(409)
       return send(200, quote)
@@ -103,13 +143,16 @@ export const demo = createServer(async (req, res) => {
     if (!initial && !retry) return send(404)
     const method = quote.methods.find(m => m.method_id === input.method_id)
     const key = req.headers['idempotency-key']
+    const saved = input.saved_instrument_id
     if (!method || !key || (initial && (input.expected_amount_minor !== quote.amount_minor || input.currency !== quote.currency)) ||
-        input.instrument_token !== (method.instrument_required ? 'pm_demo' : undefined)) return send(400)
+        (saved !== undefined && method.method_id !== 'card') || 'owner_id' in input ||
+        input.instrument_token !== (method.instrument_required && saved === undefined ? 'pm_demo' : undefined)) return send(400)
     const previous = keys.get(key)
     if (previous) {
-      if (previous.path !== path || previous.method !== method.method_id) return send(409)
+      if (previous.path !== path || previous.method !== method.method_id || previous.saved !== saved) return send(409)
       return send(initial ? 201 : 200, current(previous.id))
     }
+    if (saved !== undefined && !cards.has(saved)) return send(400)
     const order = initial ? {
       application_id, shop_id, id: randomUUID(), status: 'pending', currency: quote.currency, total_cents: quote.amount_minor,
       reservation_expires_at: new Date(Date.now() + 300000).toISOString(),
@@ -117,7 +160,7 @@ export const demo = createServer(async (req, res) => {
     if (!order) return send(404)
     if (retry && !order.can_retry) return send(409)
     orders.set(order.id, order)
-    keys.set(key, { id: order.id, method: method.method_id, path })
+    keys.set(key, { id: order.id, method: method.method_id, path, saved })
     pay(order, method, initial)
     send(initial ? 201 : 200, order)
   } catch {

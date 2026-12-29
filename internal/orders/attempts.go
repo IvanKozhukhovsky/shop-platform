@@ -29,9 +29,10 @@ func (s *Service) SetReservationTTL(ttl time.Duration) {
 var ErrAttemptConflict = errors.New("payment attempt unavailable or idempotency key reused")
 
 type PaymentAttemptRequest struct {
-	IdempotencyKey  string `json:"-"`
-	MethodID        string `json:"method_id"`
-	InstrumentToken string `json:"instrument_token,omitempty"`
+	IdempotencyKey    string    `json:"-"`
+	MethodID          string    `json:"method_id"`
+	InstrumentToken   string    `json:"instrument_token,omitempty"`
+	SavedInstrumentID uuid.UUID `json:"saved_instrument_id,omitzero"`
 }
 
 func (o *Order) expired() bool {
@@ -96,6 +97,7 @@ func (s *Service) RetryPayment(ctx context.Context, orderID, userID uuid.UUID, r
 		return nil, err
 	}
 	if !paymentv2.ValidMethodID(req.MethodID) || !paymentv2.ValidInstrumentToken(req.InstrumentToken) ||
+		(req.SavedInstrumentID != uuid.Nil && (req.MethodID != "card" || req.InstrumentToken != "")) ||
 		len(req.IdempotencyKey) > 255 || strings.TrimSpace(req.IdempotencyKey) == "" {
 		return nil, ErrInvalidOrder
 	}
@@ -113,8 +115,7 @@ func (s *Service) RetryPayment(ctx context.Context, orderID, userID uuid.UUID, r
 	if !previous.canRetry() {
 		return nil, ErrAttemptConflict
 	}
-	result, err := s.methods(ctx, paymentv2.MethodQuery{AmountMinor: previous.TotalCents, Currency: previous.Currency,
-		MethodID: req.MethodID, InstrumentToken: req.InstrumentToken})
+	result, err := s.methods(ctx, previous.selection(req.MethodID, req.InstrumentToken, req.SavedInstrumentID))
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +130,7 @@ func (s *Service) RetryPayment(ctx context.Context, orderID, userID uuid.UUID, r
 		o.orderState = orderState{
 			Status: OrderStatusPending, ReservationExpiresAt: o.ReservationExpiresAt,
 			LatestPaymentID: uuid.New(), attemptNo: o.attemptNo + 1, PaymentStatus: "pending",
-			paymentMethod: req.InstrumentToken, command: authorize, retryKeyHash: keyHash, requestHash: requestHash,
+			paymentMethod: req.InstrumentToken, savedInstrumentID: req.SavedInstrumentID, command: authorize, retryKeyHash: keyHash, requestHash: requestHash,
 		}
 		return nil
 	})

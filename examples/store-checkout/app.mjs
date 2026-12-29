@@ -4,6 +4,7 @@ import { store, adapter } from './config.mjs'
 const el = id => document.getElementById(id)
 const names = { card: 'Банковская карта', qr: 'Оплата по QR' }
 let api, timer, expiry, attempts = 0
+let widget, cards = []
 
 // Never consume a payment status, URL or secret from a return link.
 if (location.search || location.hash) history.replaceState(null, '', location.pathname)
@@ -48,6 +49,8 @@ function showSimulator(order) {
 async function run(fn) {
   clearTimeout(timer)
   clearAction()
+  closeWidget()
+  el('cards').hidden = true
   const controls = document.querySelectorAll('button, input')
   controls.forEach(c => { c.disabled = true })
   try {
@@ -59,6 +62,7 @@ async function run(fn) {
       el('refresh').hidden = false
     } else if (el('methods').childElementCount) {
       el('choose').hidden = false
+      el('cards').hidden = !adapter.setup && !cards.length
       if (api?.pending()) el('pay').textContent = 'Повторить тот же запрос'
     }
   } finally {
@@ -83,6 +87,10 @@ async function display(order) {
     el('message').textContent = paid ? 'Оплата получена. Заказ подтверждён.' :
       order.status === 'cancelled' ? 'Заказ отменён.' : 'Оплата не прошла.'
     el('restart').hidden = false
+    if (cards.length) {
+      el('cards').hidden = false
+      el('save').hidden = true
+    }
     return
   }
   if (canRetry(order)) {
@@ -132,6 +140,14 @@ async function refresh() {
 
 async function start(token) {
   api = checkout(store, token, sessionStorage)
+  cards = []
+  try {
+    cards = await api.instruments.list()
+    renderCards()
+  } catch (err) {
+    // Stores without saved cards can still offer one-time methods.
+    if (![403, 404].includes(err.status)) el('card-status').textContent = 'Список карт временно недоступен.'
+  }
   if (api.orderID()) {
     el('access').hidden = true
     return refresh()
@@ -152,7 +168,11 @@ function showMethods(quote, retry) {
     el('message').textContent = 'Предыдущий запрос не подтверждён. Проверьте заказ в магазине. Для повтора выберите тот же способ.'
     el('pay').textContent = 'Повторить тот же запрос'
   }
+  const card = quote.methods.some(m => m.method_id === 'card')
+  el('cards').hidden = !cards.length && (!adapter.setup || !card)
+  el('save').hidden = !adapter.setup || !card
   for (const method of quote.methods) {
+    if (method.method_id === 'card' && store.gateway && store.stripePublishableKey) continue
     const input = document.createElement('input')
     input.type = 'radio'
     input.name = 'method'
@@ -162,15 +182,102 @@ function showMethods(quote, retry) {
     label.append(input, names[method.method_id] ?? method.method_id)
     el('methods').append(label)
   }
+  renderCards(card)
+  if (card && !el('methods').childElementCount && adapter.setup) {
+    el('cards').open = true
+    el('message').textContent = 'Добавьте карту, чтобы оплатить заказ.'
+  }
 }
+
+function renderCards(offer = !el('save').hidden || !!el('methods').querySelector('[value="card"]')) {
+  el('saved').replaceChildren()
+  for (const label of el('methods').querySelectorAll('[data-card]')) label.remove()
+  for (const card of cards) {
+    const id = card.saved_instrument_id
+    const title = card.brand.toUpperCase() + ' •••• ' + card.last4 + ' · ' +
+      String(card.exp_month).padStart(2, '0') + '/' + String(card.exp_year).slice(-2)
+    if (offer) {
+      const label = document.createElement('label')
+      const input = document.createElement('input')
+      input.type = 'radio'
+      input.name = 'method'
+      input.value = 'card'
+      input.required = true
+      input.dataset.saved = id
+      label.dataset.card = ''
+      label.append(input, title)
+      el('methods').append(label)
+    }
+    const row = document.createElement('div')
+    const remove = document.createElement('button')
+    remove.textContent = 'Удалить'
+    remove.className = 'secondary'
+    remove.setAttribute('aria-label', 'Удалить ' + title)
+    remove.onclick = () => {
+      if (!window.confirm('Удалить карту ' + title + '?')) return
+      manage(async () => {
+        await api.instruments.detach(id)
+        cards = cards.filter(c => c.saved_instrument_id !== id)
+        renderCards(offer)
+        el('card-status').textContent = 'Карта удалена из списка.'
+      })
+    }
+    row.append(title, remove)
+    el('saved').append(row)
+  }
+  el('pay').hidden = !el('methods').childElementCount
+}
+
+function closeWidget() {
+  widget?.close()
+  widget = undefined
+  el('widget').hidden = true
+  el('save').hidden = !adapter.setup
+  el('consent').checked = false
+}
+
+async function manage(fn) {
+  const controls = document.querySelectorAll('button, input')
+  controls.forEach(c => { c.disabled = true })
+  el('card-status').textContent = ''
+  try {
+    await fn()
+  } catch (err) {
+    el('card-status').textContent = err instanceof CheckoutError ? err.message :
+      'Не удалось завершить действие. Проверьте карту и повторите попытку.'
+  } finally {
+    controls.forEach(c => { c.disabled = false })
+  }
+}
+
+el('save').onsubmit = event => {
+  event.preventDefault()
+  manage(async () => {
+    el('widget').hidden = false
+    widget = await api.instruments.begin(el('consent').checked, adapter, el('element'))
+    el('save').hidden = true
+  }).then(() => { el('widget').hidden = !widget })
+}
+el('discard').onclick = () => {
+  closeWidget()
+  el('card-status').textContent = ''
+}
+el('confirm-card').onclick = () => manage(async () => {
+  await widget.finish()
+  closeWidget()
+  cards = await api.instruments.list()
+  renderCards(true)
+  el('card-status').textContent = 'Карта сохранена. Чтобы оплатить, выберите её в списке.'
+})
 
 el('choose').onsubmit = event => {
   event.preventDefault()
-  const method = new FormData(event.currentTarget).get('method')
+  const method = event.currentTarget.querySelector('input:checked')
+  if (!method) return
   el('choose').hidden = true
   attempts = 0
   el('message').textContent = api.orderID() ? 'Проверяем оплату…' : 'Оформляем заказ…'
-  run(async () => display(await api.submit(method, adapter)))
+  run(async () => display(await api.submit(method.value, adapter, method.dataset.saved)))
 }
 el('refresh').onclick = () => run(refresh)
 el('restart').onclick = () => { api.reset(); location.reload() }

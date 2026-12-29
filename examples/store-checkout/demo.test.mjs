@@ -8,6 +8,56 @@ import { demo } from './demo.mjs'
 
 globalThis.crypto ??= webcrypto
 
+test('Локальная карта доступна после подтверждения, повторной оплаты и перезагрузки до её удаления', async t => {
+  demo.listen(0, '127.0.0.1')
+  await once(demo, 'listening')
+  t.after(() => { demo.close(); demo.closeAllConnections() })
+  const gateway = 'http://127.0.0.1:' + demo.address().port
+  const data = new Map()
+  const storage = { getItem: k => data.get(k), setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) }
+  const open = () => checkout({ ...store, gateway }, 'local-demo', storage)
+  const local = (path, input) => fetch(gateway + path, {
+    method: 'POST', headers: { Authorization: 'Bearer local-demo', 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+  const api = open()
+  await api.methods()
+  let signed = false
+  const widget = await api.instruments.begin(true, {
+    async setup(client_secret) {
+      return {
+        async confirm() {
+          assert.deepEqual(await api.instruments.list(), [])
+          assert.equal((await local('/demo/confirm-card', { client_secret })).status, 204)
+          signed = true
+        },
+        destroy() {},
+      }
+    },
+  })
+  assert.equal(signed, false)
+  const card = await widget.finish()
+  widget.close()
+  assert.equal(signed, true)
+  assert.equal(card.last4, '4242')
+  assert.deepEqual(await open().instruments.list(), [card])
+  assert.equal(data.size, 0)
+  await assert.rejects(api.submit('qr', {}, card.saved_instrument_id), /карту/)
+  const qr = await api.submit('qr', {})
+  await local('/demo/scan', { result: 'decline', order_id: qr.id, payment_id: qr.latest_payment_id })
+  await api.methods(await api.status())
+  const retry = await api.submit('card', {}, card.saved_instrument_id)
+  assert.equal(retry.id, qr.id)
+  assert.equal(retry.method_id, 'card')
+  assert.deepEqual([...data.values()], [qr.id])
+  await api.instruments.detach(card.saved_instrument_id)
+  assert.deepEqual(await open().instruments.list(), [])
+  api.reset()
+  await api.methods()
+  await assert.rejects(api.submit('card', {}, card.saved_instrument_id), error => error.status === 400)
+  assert.equal(data.size, 0)
+})
+
 test('Сканирование QR на стенде, отказ, перезагрузка и повторная оплата без второго заказа', async t => {
   demo.listen(0, '127.0.0.1')
   await once(demo, 'listening')

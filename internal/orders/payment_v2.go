@@ -23,6 +23,7 @@ import (
 )
 
 const create = "create"
+const instrumentUse = "payments.instruments.use"
 
 var errPaymentRejected = errors.New("payment request not accepted")
 
@@ -65,9 +66,13 @@ func (c *HTTPPaymentClient) executeV2(ctx context.Context, o *Order) (paymentRes
 	switch operation {
 	case authorize:
 		operation = create
-		request = paymentv2.Create{ExternalOrderID: o.ID.String(), PaymentID: o.LatestPaymentID,
+		in := paymentv2.Create{ExternalOrderID: o.ID.String(), PaymentID: o.LatestPaymentID,
 			AmountMinor: o.TotalCents, Currency: o.Currency, MethodID: o.MethodID, CaptureMode: o.CaptureMode,
-			InstrumentToken: o.paymentMethod}
+			InstrumentToken: o.paymentMethod, SavedInstrumentID: o.savedInstrumentID}
+		if in.SavedInstrumentID != uuid.Nil {
+			in.OwnerID = o.UserID
+		}
+		request = in
 	case capture, void, refund:
 		if operation == capture && o.CaptureMode != "manual" {
 			return paymentResult{}, errors.New("capture requires a manual payment")
@@ -101,6 +106,16 @@ func (c *HTTPPaymentClient) doV2(ctx context.Context, pair scope.Pair, op, suffi
 		return 0, errors.New("invalid payment scope")
 	}
 	token, ok := c.policy.Token(pair, "payments."+op)
+	var saved uuid.UUID
+	switch in := payload.(type) {
+	case paymentv2.Create:
+		saved = in.SavedInstrumentID
+	case paymentv2.MethodQuery:
+		saved = in.SavedInstrumentID
+	}
+	if saved != uuid.Nil {
+		token, ok = c.policy.TokenWith(pair, "payments."+op, instrumentUse)
+	}
 	if !ok {
 		return 0, errors.New("no service grant for this payment")
 	}

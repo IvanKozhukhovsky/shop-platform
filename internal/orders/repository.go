@@ -87,6 +87,7 @@ func (r *Repository) checkoutOrder(ctx context.Context, userID uuid.UUID, finger
 	}
 	// Challenges are only returned by the owner-only GET endpoint.
 	order.paymentMethod, order.clientSecret, order.nextActionURL = "", "", ""
+	order.savedInstrumentID = uuid.Nil
 	return order, nil
 }
 
@@ -99,11 +100,11 @@ func (r *Repository) CreateOrderWithOutbox(ctx context.Context, order *Order, fi
 		// Insert order
 		tag, err := tx.Exec(ctx,
 			`INSERT INTO orders (id, user_id, status, total_cents, currency, payment_method, created_at, updated_at,
-             checkout_key_hash, checkout_request_hash, application_id, shop_id, method_id, capture_mode)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9,''), NULLIF($10,''),$11,$12,$13,$14)
+             checkout_key_hash, checkout_request_hash, application_id, shop_id, method_id, capture_mode, saved_instrument_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9,''), NULLIF($10,''),$11,$12,$13,$14,$15)
              ON CONFLICT ON CONSTRAINT orders_checkout_key DO NOTHING`,
 			order.ID, order.UserID, order.Status, order.TotalCents, order.Currency, order.paymentMethod, order.CreatedAt, order.UpdatedAt,
-			fingerprint.keyHash, fingerprint.requestHash, order.ApplicationID, order.ShopID, order.MethodID, order.CaptureMode,
+			fingerprint.keyHash, fingerprint.requestHash, order.ApplicationID, order.ShopID, order.MethodID, order.CaptureMode, nullUUID(order.savedInstrumentID),
 		)
 		if err != nil {
 			return err
@@ -155,17 +156,17 @@ const orderColumns = `id, user_id, status, total_cents, currency, latest_payment
     payment_status, payment_method, client_secret, next_action_url, cancellation_pending,
     cancellation_attempt, payment_command, created_at, updated_at, application_id, shop_id,
     payment_version, payment_operation_id, payment_operation, method_id, capture_mode,
-    reservation_expires_at,attempt_no,command_tries,needs_review`
+    reservation_expires_at,attempt_no,command_tries,needs_review,saved_instrument_id`
 
 func scanOrder(row pgx.Row) (*Order, error) {
 	var order Order
-	var paymentID, operationID pgtype.UUID
+	var paymentID, operationID, savedID pgtype.UUID
 	var expiry *time.Time
 	err := row.Scan(&order.ID, &order.UserID, &order.Status, &order.TotalCents, &order.Currency, &paymentID,
 		&order.PaymentStatus, &order.paymentMethod, &order.clientSecret, &order.nextActionURL,
 		&order.CancellationPending, &order.cancellationAttempt, &order.command, &order.CreatedAt, &order.UpdatedAt,
 		&order.ApplicationID, &order.ShopID, &order.paymentVersion, &operationID, &order.operation, &order.MethodID, &order.CaptureMode,
-		&expiry, &order.attemptNo, &order.commandTries, &order.needsReview)
+		&expiry, &order.attemptNo, &order.commandTries, &order.needsReview, &savedID)
 	if err == pgx.ErrNoRows {
 		return nil, ErrOrderNotFound
 	}
@@ -177,6 +178,9 @@ func scanOrder(row pgx.Row) (*Order, error) {
 	}
 	if operationID.Valid {
 		order.operationID = uuid.UUID(operationID.Bytes)
+	}
+	if savedID.Valid {
+		order.savedInstrumentID = uuid.UUID(savedID.Bytes)
 	}
 	if paymentID.Valid {
 		order.LatestPaymentID = uuid.UUID(paymentID.Bytes)
@@ -284,6 +288,11 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paym
 		if err := apply(order); err != nil {
 			return err
 		}
+		// Retain the opaque reference only while waiting for inventory or
+		// retrying an uncertain authorization. Refunds use the payment ID.
+		if order.Status != OrderStatusPending || (order.LatestPaymentID != uuid.Nil && order.command != authorize) {
+			order.savedInstrumentID = uuid.Nil
+		}
 		if order.orderState == before {
 			return nil
 		}
@@ -301,12 +310,12 @@ func (r *Repository) transition(ctx context.Context, id uuid.UUID, receipt *paym
             cancellation_attempt=$9, payment_command=$10,
             command_at=CASE WHEN payment_command <> $10 THEN now() ELSE command_at END,
             payment_version=$11,payment_operation_id=$12,payment_operation=$13,
-            reservation_expires_at=$16,attempt_no=$17,method_id=$18,capture_mode=$19,needs_review=$20,
+            reservation_expires_at=$16,attempt_no=$17,method_id=$18,capture_mode=$19,needs_review=$20,saved_instrument_id=$21,
             command_tries=CASE WHEN payment_command <> $10 THEN 0 ELSE command_tries END,
             updated_at=now() WHERE id=$1 AND application_id=$14 AND shop_id=$15`,
 			id, order.Status, nullUUID(order.LatestPaymentID), order.PaymentStatus, order.paymentMethod,
 			order.clientSecret, order.nextActionURL, order.CancellationPending, order.cancellationAttempt, order.command,
-			order.paymentVersion, nullUUID(order.operationID), order.operation, pair.ApplicationID, pair.ShopID, expiry, order.attemptNo, order.MethodID, order.CaptureMode, order.needsReview)
+			order.paymentVersion, nullUUID(order.operationID), order.operation, pair.ApplicationID, pair.ShopID, expiry, order.attemptNo, order.MethodID, order.CaptureMode, order.needsReview, nullUUID(order.savedInstrumentID))
 		if err != nil || order.Status == previous {
 			return err
 		}

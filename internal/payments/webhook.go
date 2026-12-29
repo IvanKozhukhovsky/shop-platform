@@ -107,6 +107,22 @@ func (h *Handler) handleStripeWebhook(w http.ResponseWriter, r *http.Request, c 
 		return
 	}
 	switch event.Type {
+	case "payment_method.detached":
+		if c != nil {
+			var method struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(event.Data.Object, &method) != nil || method.ID == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if err := h.service.externalDetach(r.Context(), c, method.ID); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
 	case "payment_intent.amount_capturable_updated", "payment_intent.succeeded", "payment_intent.payment_failed", "payment_intent.canceled",
 		"refund.created", "refund.updated", "refund.failed", "charge.refund.updated":
 	default:

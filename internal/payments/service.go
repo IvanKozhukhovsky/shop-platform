@@ -127,8 +127,16 @@ func (s *Service) run(ctx context.Context, op *operation) (err error) {
 	input := &ProviderInput{OperationID: op.ID, InternalPaymentID: p.ID, OrderID: p.OrderID,
 		AmountCents: p.AmountCents, Currency: p.Currency, ProviderPaymentID: p.TransactionID, PaymentMethod: p.PaymentMethod}
 	if p.Valid() {
+		if op.Kind == authorize && p.ProviderName == ProviderStripe && p.PaymentMethod == "" && p.ConnectionID != uuid.Nil {
+			if err := s.savedAuthorization(ctx, p, input); err != nil {
+				if errors.Is(err, errInstrumentState) {
+					return s.complete(ctx, op, &ProviderResult{Status: PaymentStatusFailed}, true)
+				}
+				return err
+			}
+		}
 		if _, supported := adapterMethod(prov.Name(), p.MethodID, p.CaptureMode); !supported ||
-			(op.Kind == authorize && !prov.ValidateInstrument(p.MethodID, p.CaptureMode, p.PaymentMethod)) {
+			(op.Kind == authorize && !prov.ValidateInstrument(p.MethodID, p.CaptureMode, input.PaymentMethod)) {
 			return errConnection
 		}
 		input.MethodID, input.CaptureMode = p.MethodID, p.CaptureMode

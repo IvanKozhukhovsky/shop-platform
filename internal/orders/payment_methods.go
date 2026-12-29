@@ -41,6 +41,15 @@ func (s *Service) PaymentMethods(ctx context.Context, req *PaymentMethodsRequest
 	return s.methods(ctx, paymentv2.MethodQuery{AmountMinor: order.TotalCents, Currency: order.Currency})
 }
 
+// Only a saved selection needs the verified owner at Payments.
+func (o *Order) selection(method, token string, saved uuid.UUID) paymentv2.MethodQuery {
+	q := paymentv2.MethodQuery{AmountMinor: o.TotalCents, Currency: o.Currency, MethodID: method, InstrumentToken: token, SavedInstrumentID: saved}
+	if saved != uuid.Nil {
+		q.OwnerID = o.UserID
+	}
+	return q
+}
+
 // A selection is valid only if Payments approves that one method for this exact
 // basket. Recheck at order creation regardless of a prior discovery request.
 func (s *Service) methods(ctx context.Context, q paymentv2.MethodQuery) (paymentv2.Methods, error) {
@@ -65,7 +74,8 @@ func (s *Service) methods(ctx context.Context, q paymentv2.MethodQuery) (payment
 		seen[method.MethodID] = true
 	}
 	if q.MethodID != "" && (len(result.Methods) != 1 || result.Methods[0].MethodID != q.MethodID ||
-		(result.Methods[0].InstrumentRequired && q.InstrumentToken == "")) {
+		(result.Methods[0].InstrumentRequired && q.InstrumentToken == "" && q.SavedInstrumentID == uuid.Nil) ||
+		(q.SavedInstrumentID != uuid.Nil && result.Methods[0].CaptureMode != "manual")) {
 		return paymentv2.Methods{}, ErrInvalidOrder
 	}
 	return result, nil
@@ -74,6 +84,11 @@ func (s *Service) methods(ctx context.Context, q paymentv2.MethodQuery) (payment
 func (c *HTTPPaymentClient) Methods(ctx context.Context, q paymentv2.MethodQuery) (paymentv2.Methods, error) {
 	var result paymentv2.Methods
 	p := scope.FromContext(ctx)
+	if q.SavedInstrumentID != uuid.Nil {
+		if _, ok := c.policy.TokenWith(p, "payments.create", instrumentUse); !ok {
+			return paymentv2.Methods{}, ErrPaymentUnavailable
+		}
+	}
 	code, err := c.doV2(ctx, p, "methods", "/methods", "", q, &result)
 	if code == http.StatusBadRequest {
 		return paymentv2.Methods{}, ErrInvalidOrder

@@ -31,6 +31,9 @@ func (h *Handler) RegisterScopedRoutes(r chi.Router, policy *scope.Policy) {
 		r.Post("/api/v1/payments/webhooks/stripe", h.stripeWebhook)
 	}
 	const base = scope.Prefix + "/payments"
+	for action, permission := range map[string]string{"setup": "setup", "confirm": "setup", "detach": "detach", "list": "read"} {
+		r.Post(base+"/instruments/"+action, scope.Guard(policy, "payments.instruments."+permission, h.instrumentCommand(action)))
+	}
 	r.Post(base+"/methods", h.scoped(policy, "methods"))
 	r.Post(base, h.scoped(policy, "create"))
 	r.Get(base+"/{payment_id}", h.scoped(policy, "read"))
@@ -65,6 +68,12 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 			if !decodeV2(w, r, &query) {
 				h.v2Error(w, errInvalidRequest)
 				return
+			}
+			if query.SavedInstrumentID != uuid.Nil {
+				if code := policy.Check(r, pair, "payments.instruments.use"); code != 0 {
+					w.WriteHeader(code)
+					return
+				}
 			}
 			methods, err := h.service.methods(r.Context(), pair, query)
 			if err != nil {
@@ -104,6 +113,12 @@ func (h *Handler) scoped(policy *scope.Policy, route string) http.HandlerFunc {
 				h.v2Error(w, errInvalidRequest)
 				return
 			}
+			if in.SavedInstrumentID != uuid.Nil {
+				if code := policy.Check(r, pair, "payments.instruments.use"); code != 0 {
+					w.WriteHeader(code)
+					return
+				}
+			}
 			op.Kind, op.PaymentID, op.Create = authorize, in.PaymentID, in
 		}
 		if err := h.service.executeV2(r.Context(), op); err != nil {
@@ -121,6 +136,20 @@ func decodeV2(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if err != nil || !utf8.Valid(raw) || !validJSONFields(json.NewDecoder(bytes.NewReader(raw)), false) {
 		return false
 	}
+	// UUID fields are canonical strings. Reject explicit zeroes and aliases
+	// which would otherwise turn a saved selection into an ordinary charge.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	for _, name := range []string{"owner_id", "saved_instrument_id", "setup_id"} {
+		if value, ok := fields[name]; ok {
+			var id uuid.UUID
+			if json.Unmarshal(value, &id) != nil || id == uuid.Nil || string(value) != `"`+id.String()+`"` {
+				return false
+			}
+		}
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	return decoder.Decode(dst) == nil && decoder.Decode(new(any)) == io.EOF
@@ -132,6 +161,7 @@ func validCreate(c *paymentv2.Create) bool {
 	return c != nil && c.PaymentID != uuid.Nil && strings.TrimSpace(c.ExternalOrderID) != "" &&
 		utf8.RuneCountInString(c.ExternalOrderID) <= 128 && !strings.ContainsRune(c.ExternalOrderID, 0) &&
 		validAmount(c.AmountMinor, c.Currency) && paymentv2.ValidMethodID(c.MethodID) &&
+		validSelection(c.MethodID, c.OwnerID, c.SavedInstrumentID, c.InstrumentToken) &&
 		(c.CaptureMode == "manual" || c.CaptureMode == "automatic") && paymentv2.ValidInstrumentToken(c.InstrumentToken)
 }
 
@@ -186,7 +216,7 @@ func (h *Handler) v2Error(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, "key_expired"
 	case errors.Is(err, errConflict):
 		status, code = http.StatusConflict, "key_conflict"
-	case errors.As(err, &conflict):
+	case errors.As(err, &conflict), errors.Is(err, errInstrumentState):
 		status, code = http.StatusConflict, "invalid_state"
 	}
 	h.respond(w, status, map[string]string{"code": code})

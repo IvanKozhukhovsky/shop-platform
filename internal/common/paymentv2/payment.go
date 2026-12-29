@@ -11,13 +11,15 @@ import (
 )
 
 type Create struct {
-	ExternalOrderID string    `json:"external_order_id"`
-	PaymentID       uuid.UUID `json:"payment_id"`
-	AmountMinor     int       `json:"amount_minor"`
-	Currency        string    `json:"currency"`
-	MethodID        string    `json:"method_id"`
-	CaptureMode     string    `json:"capture_mode"`
-	InstrumentToken string    `json:"instrument_token,omitempty"`
+	OwnerID           uuid.UUID `json:"owner_id,omitzero"`
+	SavedInstrumentID uuid.UUID `json:"saved_instrument_id,omitzero"`
+	ExternalOrderID   string    `json:"external_order_id"`
+	PaymentID         uuid.UUID `json:"payment_id"`
+	AmountMinor       int       `json:"amount_minor"`
+	Currency          string    `json:"currency"`
+	MethodID          string    `json:"method_id"`
+	CaptureMode       string    `json:"capture_mode"`
+	InstrumentToken   string    `json:"instrument_token,omitempty"`
 }
 
 type Data struct {

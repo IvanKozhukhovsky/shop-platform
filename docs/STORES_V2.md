@@ -11,6 +11,7 @@
 | Gateway → Orders | `GATEWAY_ORDERS_ACCESS_FILE` | `ORDERS_ACCESS_FILE` | `orders.create`, `orders.read`, `orders.cancel` |
 | Orders → Payments | `ORDERS_PAYMENTS_ACCESS_FILE` | `PAYMENTS_ACCESS_FILE` | [команды и чтение платежа](../cmd/orders-service/README.md) |
 | Orders → Catalog | `ORDERS_CATALOG_ACCESS_FILE` | `CATALOG_ACCESS_FILE` | `catalog.read` |
+| Gateway → Payments | `GATEWAY_INSTRUMENTS_ACCESS_FILE` | `PAYMENTS_ACCESS_FILE` | [сохранённые карты](SAVED_INSTRUMENTS.md) по выбору магазина |
 | Gateway → Catalog | `GATEWAY_CATALOG_ACCESS_FILE` | `CATALOG_ACCESS_FILE` | `catalog.read` для витрины, `catalog.write` для сотрудников |
 | Gateway → Inventory | `GATEWAY_INVENTORY_ACCESS_FILE` | `INVENTORY_ACCESS_FILE` | `inventory.adjust`, `inventory.reserve` |
 | Gateway → Reporting | `GATEWAY_REPORTING_ACCESS_FILE` | `REPORTING_ACCESS_FILE` | `reports.read` |

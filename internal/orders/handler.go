@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"shop-platform/internal/common"
+	"shop-platform/internal/common/paymentv2"
 	"shop-platform/internal/common/scope"
 )
 
@@ -95,7 +97,11 @@ func owner(r *http.Request) uuid.UUID {
 }
 
 func decodeCheckout(w http.ResponseWriter, r *http.Request, dst any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil || !paymentv2.ValidSelectionJSON(raw) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	return decoder.Decode(dst) == nil && decoder.Decode(&struct{}{}) == io.EOF
 }
